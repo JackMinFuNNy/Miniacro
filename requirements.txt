@@ -1,0 +1,8 @@
+PySide6
+PyMuPDF
+# опционально — конвертация PDF -> DOCX:
+pdf2docx
+# опционально — конвертация DOCX -> PDF через установленный MS Word:
+docx2pdf
+# для DOCX -> PDF без MS Word нужен LibreOffice (soffice) — ставится отдельно,
+# не через pip: https://www.libreoffice.org/download/

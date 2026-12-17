@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
 
-Редактор PDF (страницы, картинки, текст) + пакетное переименование
-+ пакетная конвертация PDF ⇄ Word + пакетная печать на PDF.
+Вкладки:
+    Редактор PDF — страницы, картинки, текст, замазка (redaction)
+    Пакетное переименование — шаблоны, regex, транслит, откат по логу
+    Конвертация PDF ⇄ Word — pdf2docx / LibreOffice / MS Word
+    Пакетная печать — одна печать на много PDF в одном месте, пресеты
+    Пакетные операции — объединение, Bates-нумерация, водяной знак,
+        обрезка полей, шифрование AES-256, сжатие
 
 Зависимости:
     pip install PySide6 PyMuPDF
     # опционально для конвертации:
     pip install pdf2docx docx2pdf
+    # для конвертации DOCX -> PDF без MS Office нужен LibreOffice
 """
 from __future__ import annotations
 
@@ -35,7 +41,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QTextEdit, QProgressBar,
     QCheckBox, QGroupBox, QFormLayout, QDialog, QDialogButtonBox, QColorDialog,
-    QAbstractItemView,
+    QAbstractItemView, QStackedWidget,
 )
 
 PDF_EXT = {".pdf"}
@@ -246,6 +252,68 @@ def undo_log(log: Path) -> tuple[int, int]:
     return n, skip
 
 
+# ============================================================ хелперы пакетных операций
+
+MM = 72.0 / 25.4  # пунктов в миллиметре
+
+
+def _save_as(doc: fitz.Document, target, **kw):
+    '''Безопасное сохранение: в tmp рядом с целью, затем атомарный replace.
+    Работает даже когда target — путь открытого документа
+    (PyMuPDF не даёт сохранять по тому же пути).'''
+    target = Path(target)
+    tmp = target.with_name(f".__tmp_{uuid.uuid4().hex}.pdf")
+    try:
+        doc.save(str(tmp), **kw)
+        doc.close()
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def insert_text_best(page: fitz.Page, pt, text: str, size: int, color, font: str | None):
+    '''Вставка текста: сначала TTF с кириллицей, потом base14 helv.'''
+    kw = dict(fontsize=size, color=color)
+    if font:
+        try:
+            page.insert_text(pt, text, fontname="TT0", fontfile=font, **kw)
+            return
+        except Exception:
+            pass
+    page.insert_text(pt, text, fontname="helv", **kw)
+
+
+def draw_watermark(page: fitz.Page, text: str, size: int, opacity: float,
+                   angle: int, color, font: str | None):
+    '''Полупрозрачный текст под углом в центре страницы.'''
+    pw, ph = page.rect.width, page.rect.height
+    pivot = fitz.Point(pw / 2, ph / 2)
+    try:
+        tw = fitz.get_text_length(text, fontname="helv", fontsize=size)
+    except Exception:
+        tw = len(text) * size * 0.5
+    pt = fitz.Point(pw / 2 - tw / 2, ph / 2)
+    morph = (pivot, fitz.Matrix(angle))
+    shape = page.new_shape()
+    ok = False
+    if font:
+        try:
+            shape.insert_text(pt, text, fontsize=size, fontname="TT0", fontfile=font,
+                              color=color, morph=morph)
+            ok = True
+        except Exception:
+            ok = False
+    if not ok:
+        shape.insert_text(pt, text, fontsize=size, fontname="helv",
+                          color=color, morph=morph)
+    shape.finish(color=color, fill=color, fill_opacity=opacity, stroke_opacity=opacity)
+    shape.commit(overlay=True)
+
+
 # ============================================================ фоновый поток
 
 class Worker(QThread):
@@ -329,6 +397,8 @@ class EditorTab(QWidget):
         self.staged_file: str | None = None
         self.staged_orig: QPixmap | None = None
         self.text_mode = False
+        self.redact_mode = False
+        self.redact_anchor = None
         self._sync = False
         self._token = 0
 
@@ -377,6 +447,10 @@ class EditorTab(QWidget):
         self.tbtn.setCheckable(True)
         self.tbtn.toggled.connect(self.set_text_mode)
         r3.addWidget(self.tbtn)
+        self.rbtn = QPushButton("🧹 Замазать (2 клика)")
+        self.rbtn.setCheckable(True)
+        self.rbtn.toggled.connect(self.set_redact_mode)
+        r3.addWidget(self.rbtn)
         r3.addStretch()
         root.addLayout(r3)
 
@@ -466,6 +540,7 @@ class EditorTab(QWidget):
 
     def show_page(self, i: int):
         self.drop_staged()
+        self.redact_anchor = None
         self.scene.clear()
         if self.doc is None or i < 0 or i >= len(self.doc):
             self.info.setText("Файл не открыт")
@@ -650,7 +725,7 @@ class EditorTab(QWidget):
         if self.staged:
             self.scene.removeItem(self.staged)
         self.staged = self.staged_orig = self.staged_file = None
-        if not self.text_mode:
+        if not self.text_mode and not self.redact_mode:
             self.view.setDragMode(QGraphicsView.ScrollHandDrag)
 
     def commit_image(self):
@@ -670,13 +745,58 @@ class EditorTab(QWidget):
         self.drop_staged()
         self.show_page(row)
 
+    # ---------- замазка текста (redaction)
+    def set_redact_mode(self, on):
+        self.redact_mode = on
+        self.redact_anchor = None
+        if on and self.tbtn.isChecked():
+            self.tbtn.setChecked(False)
+        self.view.setDragMode(
+            QGraphicsView.NoDrag if (on or self.text_mode) else QGraphicsView.ScrollHandDrag)
+
+    def redact_click(self, pt: QPointF):
+        row = self.thumbs.currentRow()
+        if not (0 <= row < len(self.doc)):
+            return
+        x, y = pt.x() / self.zoom, pt.y() / self.zoom
+        if self.redact_anchor is None:
+            self.redact_anchor = (x, y)
+            self.show_page(row)
+            self.scene.addEllipse(x * self.zoom - 5, y * self.zoom - 5, 10, 10,
+                                  QColor(200, 0, 0), QColor(200, 0, 0))
+            self.info.setText("Замазка: теперь кликни в противоположный угол области")
+            return
+        x0, y0 = self.redact_anchor
+        rect = fitz.Rect(min(x0, x), min(y0, y), max(x0, x), max(y0, y))
+        self.redact_anchor = None
+        if rect.width < 2 or rect.height < 2:
+            self.rbtn.setChecked(False)
+            self.show_page(row)
+            return
+        page = self.doc[row]
+        if page.rotation:
+            rect *= page.derotation_matrix
+        self.push_undo()
+        page.add_redact_annot(rect, fill=(0, 0, 0))
+        page.apply_redactions()
+        self.rbtn.setChecked(False)
+        self.show_page(row)
+
     # ---------- текст
     def set_text_mode(self, on):
         self.text_mode = on
-        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
+        if on and self.rbtn.isChecked():
+            self.rbtn.setChecked(False)
+        self.view.setDragMode(
+            QGraphicsView.NoDrag if (on or self.redact_mode) else QGraphicsView.ScrollHandDrag)
 
     def canvas_click(self, pt: QPointF):
-        if not self.text_mode or not self._need():
+        if not self._need():
+            return
+        if self.redact_mode:
+            self.redact_click(pt)
+            return
+        if not self.text_mode:
             return
         row = self.thumbs.currentRow()
         if not (0 <= row < len(self.doc)):
@@ -894,10 +1014,13 @@ class RenameTab(QWidget):
     def undo(self):
         f, _ = QFileDialog.getOpenFileName(self, "Лог переименования", "", "CSV (*.csv)")
         if f:
-            n = undo_log(Path(f))
+            n, skipped = undo_log(Path(f))
             self.files = []
             self.preview()
-            QMessageBox.information(self, "Откат", f"Возвращено имён: {n}")
+            msg = f"Возвращено имён: {n}"
+            if skipped:
+                msg += f" (пропущено: {skipped})"
+            QMessageBox.information(self, "Откат", msg)
 
 
 # ============================================================ конвертация
@@ -1564,7 +1687,14 @@ class StampTab(QWidget):
                                 rect *= page.derotation_matrix
                             page.insert_image(rect, filename=stamp_path,
                                               overlay=True, keep_proportion=not stretch)
-                        doc.save(str(out / f.name), garbage=3, deflate=True)
+                        target = out / f.name
+                        if target.resolve() == f.resolve():
+                            tmp = f.with_name(f".__tmp_{uuid.uuid4().hex}{f.suffix}")
+                            doc.save(str(tmp), garbage=3, deflate=True)
+                            doc.close()
+                            os.replace(tmp, target)
+                        else:
+                            doc.save(str(target), garbage=3, deflate=True)
                         ok += 1
                     finally:
                         doc.close()
@@ -1592,6 +1722,341 @@ class StampTab(QWidget):
             QMessageBox.critical(self, "Пакетная печать", msg)
 
 
+# ============================================================ пакетные операции
+
+class BatchTab(QWidget):
+    """Объединение PDF в один, Bates-нумерация, водяной знак, обрезка полей,
+    шифрование, сжатие — пакетно по списку файлов."""
+
+    def __init__(self):
+        super().__init__()
+        self.files: list[Path] = []
+        self.worker: Worker | None = None
+        root = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.mode = QComboBox()
+        self.mode.addItems([
+            "Объединить все в один PDF",
+            "Сквозная нумерация страниц (Bates)",
+            "Текстовый водяной знак",
+            "Обрезка полей",
+            "Шифрование паролем (AES-256)",
+            "Сжатие и очистка",
+        ])
+        self.mode.currentIndexChanged.connect(lambda _: self.opts.setCurrentIndex(
+            self.mode.currentIndex()))
+        top.addWidget(self.mode)
+        for t, s in (("➕ Файлы", self.add_files), ("📁 Папку", self.add_folder),
+                     ("Очистить", self.clear)):
+            b = QPushButton(t)
+            b.clicked.connect(s)
+            top.addWidget(b)
+        self.run = QPushButton("▶ ЗАПУСТИТЬ")
+        self.run.clicked.connect(self.start)
+        top.addWidget(self.run)
+        top.addStretch()
+        root.addLayout(top)
+
+        self.opts = QStackedWidget()
+        self.opts.addWidget(self._page_merge())
+        self.opts.addWidget(self._page_bates())
+        self.opts.addWidget(self._page_watermark())
+        self.opts.addWidget(self._page_crop())
+        self.opts.addWidget(self._page_encrypt())
+        self.opts.addWidget(self._page_compress())
+        root.addWidget(self.opts)
+
+        self.list = QListWidget()
+        root.addWidget(self.list, 1)
+
+        bot = QHBoxLayout()
+        bot.addWidget(QLabel("Куда:"))
+        self.out_edit = QLineEdit(str(Path.cwd() / "batch_out"))
+        bot.addWidget(self.out_edit, 1)
+        ob = QPushButton("Обзор…")
+        ob.clicked.connect(self.pick_out)
+        bot.addWidget(ob)
+        root.addLayout(bot)
+
+        self.pb = QProgressBar()
+        root.addWidget(self.pb)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFixedHeight(120)
+        root.addWidget(self.log)
+
+    # ---------- страницы опций
+    def _page_merge(self):
+        w = QWidget(); f = QFormLayout(w)
+        self.m_name = QLineEdit("merged.pdf")
+        f.addRow("Итоговый файл:", self.m_name)
+        return w
+
+    def _page_bates(self):
+        w = QWidget(); f = QFormLayout(w)
+        self.b_prefix = QLineEdit("")
+        self.b_start = QSpinBox(); self.b_start.setRange(1, 99999999); self.b_start.setValue(1)
+        self.b_digits = QSpinBox(); self.b_digits.setRange(1, 10); self.b_digits.setValue(4)
+        self.b_size = QSpinBox(); self.b_size.setRange(6, 72); self.b_size.setValue(10)
+        self.b_pos = QComboBox()
+        self.b_pos.addItems(["Низ по центру", "Верх по центру", "Низ справа", "Верх справа"])
+        f.addRow("Префикс:", self.b_prefix)
+        f.addRow("Начать с:", self.b_start)
+        f.addRow("Цифр в номере:", self.b_digits)
+        f.addRow("Кегль:", self.b_size)
+        f.addRow("Позиция:", self.b_pos)
+        return w
+
+    def _page_watermark(self):
+        w = QWidget(); f = QFormLayout(w)
+        self.wm_text = QLineEdit("КОНФИДЕНЦИАЛЬНО")
+        self.wm_size = QSpinBox(); self.wm_size.setRange(8, 200); self.wm_size.setValue(48)
+        self.wm_opacity = QDoubleSpinBox(); self.wm_opacity.setRange(0.05, 1.0)
+        self.wm_opacity.setSingleStep(0.05); self.wm_opacity.setValue(0.30)
+        self.wm_angle = QSpinBox(); self.wm_angle.setRange(-90, 90); self.wm_angle.setValue(45)
+        self.wm_color = QColor(180, 0, 0)
+        self.wm_btn = QPushButton("Выбрать цвет…")
+        self.wm_btn.clicked.connect(self.pick_wm_color)
+        self._paint_wm_btn()
+        f.addRow("Текст:", self.wm_text)
+        f.addRow("Кегль:", self.wm_size)
+        f.addRow("Прозрачность:", self.wm_opacity)
+        f.addRow("Угол, °:", self.wm_angle)
+        f.addRow("Цвет:", self.wm_btn)
+        return w
+
+    def _page_crop(self):
+        w = QWidget(); f = QFormLayout(w)
+        self.c_top = QDoubleSpinBox(); self.c_right = QDoubleSpinBox()
+        self.c_bottom = QDoubleSpinBox(); self.c_left = QDoubleSpinBox()
+        for s in (self.c_top, self.c_right, self.c_bottom, self.c_left):
+            s.setRange(0, 100); s.setSingleStep(1); s.setSuffix(" мм")
+        f.addRow("Сверху:", self.c_top)
+        f.addRow("Справа:", self.c_right)
+        f.addRow("Снизу:", self.c_bottom)
+        f.addRow("Слева:", self.c_left)
+        return w
+
+    def _page_encrypt(self):
+        w = QWidget(); f = QFormLayout(w)
+        self.e_pw = QLineEdit()
+        self.e_pw.setEchoMode(QLineEdit.Password)
+        self.e_pw2 = QLineEdit()
+        self.e_pw2.setEchoMode(QLineEdit.Password)
+        f.addRow("Пароль:", self.e_pw)
+        f.addRow("Повторите:", self.e_pw2)
+        f.addRow(QLabel("Открытие — только с паролем. Печать и копирование разрешены."))
+        return w
+
+    def _page_compress(self):
+        w = QWidget(); f = QFormLayout(w)
+        self.k_subset = QCheckBox("Вырезать неиспользуемые шрифты (медленнее, меньше файл)")
+        self.k_subset.setChecked(True)
+        f.addRow(self.k_subset)
+        f.addRow(QLabel("Удаляет мусор, сжимает потоки и изображения."))
+        return w
+
+    def pick_wm_color(self):
+        c = QColorDialog.getColor(self.wm_color, self)
+        if c.isValid():
+            self.wm_color = c
+            self._paint_wm_btn()
+
+    def _paint_wm_btn(self):
+        self.wm_btn.setStyleSheet(f"background:{self.wm_color.name()}")
+
+    # ---------- список файлов
+    def add_files(self):
+        fs, _ = QFileDialog.getOpenFileNames(self, "PDF-файлы", "", "PDF (*.pdf)")
+        self.add_paths([Path(f) for f in fs])
+
+    def add_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Папка с PDF")
+        if d:
+            self.add_paths(iter_files(Path(d), PDF_EXT))
+
+    def add_paths(self, paths):
+        pdfs = {p for p in paths if p.suffix.lower() == ".pdf"}
+        if pdfs:
+            self.files = sorted(set(self.files) | pdfs)
+            self.list.clear()
+            self.list.addItems(str(p) for p in self.files)
+
+    def clear(self):
+        self.files = []
+        self.list.clear()
+
+    def pick_out(self):
+        d = QFileDialog.getExistingDirectory(self, "Куда сохранить")
+        if d:
+            self.out_edit.setText(d)
+
+    # ---------- запуск
+    def start(self):
+        if self.worker and self.worker.isRunning():
+            return
+        if not self.files:
+            return QMessageBox.information(self, "Пусто", "Добавь PDF-файлы.")
+        op = self.mode.currentIndex()
+        out = Path(self.out_edit.text())
+        out.mkdir(parents=True, exist_ok=True)
+        files = list(self.files)
+
+        if op == 0:
+            name = self.m_name.text().strip() or "merged.pdf"
+            if not name.lower().endswith(".pdf"):
+                name += ".pdf"
+            if (out / name).exists() and QMessageBox.question(
+                    self, "Перезапись", f"«{name}» уже существует. Перезаписать?") != QMessageBox.Yes:
+                return
+        if op == 4:
+            if not self.e_pw.text():
+                return QMessageBox.warning(self, "Пароль", "Введи пароль.")
+            if self.e_pw.text() != self.e_pw2.text():
+                return QMessageBox.warning(self, "Пароль", "Пароли не совпадают.")
+        overwriting = [f for f in files if (out / f.name).exists()
+                       and (out / f.name).resolve() == f.resolve()]
+        if op != 0 and overwriting and QMessageBox.question(
+                self, "Перезапись",
+                f"Будет перезаписано в исходной папке: {len(overwriting)} файл(ов).\n"
+                f"Продолжить?") != QMessageBox.Yes:
+            return
+
+        self.log.clear()
+        self.pb.setMaximum(len(files))
+        self.pb.setValue(0)
+        self.run.setEnabled(False)
+
+        # --- объединение
+        if op == 0:
+            def job(w: Worker):
+                dst = fitz.open()
+                ok = 0
+                for i, p in enumerate(files, 1):
+                    w.log.emit(f"[{i}/{len(files)}] {p.name}")
+                    try:
+                        src = fitz.open(str(p))
+                        try:
+                            if src.needs_pass:
+                                raise RuntimeError("защищён паролем")
+                            dst.insert_pdf(src)
+                            ok += 1
+                        finally:
+                            src.close()
+                    except Exception as e:
+                        w.log.emit(f"   ОШИБКА: {e}")
+                    w.progress.emit(i, len(files))
+                total = len(dst)
+                if ok == len(files):
+                    _save_as(dst, out / name, garbage=3, deflate=True)
+                    w.log.emit(f"Готово: {out / name} (файлов: {ok}, страниц: {total})")
+                else:
+                    dst.close()
+                    w.log.emit(f"Прервано: ошибок {len(files) - ok}, файл не сохранён")
+            self._launch(job)
+            return
+
+        # --- общие параметры для пофайловых операций
+        font = find_font()
+        pos_i = self.b_pos.currentIndex() if op == 1 else 0
+        wm = (self.wm_text.text().strip() or "DRAFT", self.wm_size.value(),
+              self.wm_opacity.value(), self.wm_angle.value(),
+              (self.wm_color.redF(), self.wm_color.greenF(), self.wm_color.blueF()))
+        crop = (self.c_top.value(), self.c_right.value(),
+                self.c_bottom.value(), self.c_left.value())
+        pw_text = self.e_pw.text()
+        do_subset = self.k_subset.isChecked()
+
+        def job(w: Worker):
+            ok = bad = 0
+            n = len(files)
+            num = self.b_start.value()
+            prefix = self.b_prefix.text()
+            digits = self.b_digits.value()
+            bsize = self.b_size.value()
+            for i, p in enumerate(files, 1):
+                w.log.emit(f"[{i}/{n}] {p.name}")
+                try:
+                    doc = fitz.open(str(p))
+                    try:
+                        if doc.needs_pass:
+                            raise RuntimeError("защищён паролем")
+                        if op == 1:      # Bates
+                            for page in doc:
+                                label = f"{prefix}{num:0{digits}d}"
+                                pr = page.rect
+                                if pos_i == 0:
+                                    pt = fitz.Point(pr.width / 2 - 30, pr.height - 18)
+                                elif pos_i == 1:
+                                    pt = fitz.Point(pr.width / 2 - 30, 24)
+                                elif pos_i == 2:
+                                    pt = fitz.Point(pr.width - 100, pr.height - 18)
+                                else:
+                                    pt = fitz.Point(pr.width - 100, 24)
+                                if page.rotation:
+                                    pt *= page.derotation_matrix
+                                insert_text_best(page, pt, label, bsize, (0, 0, 0), font)
+                                num += 1
+                        elif op == 2:    # водяной знак
+                            for page in doc:
+                                draw_watermark(page, wm[0], wm[1], wm[2], wm[3], wm[4], font)
+                        elif op == 3:    # обрезка полей
+                            for pi in range(len(doc)):
+                                page = doc[pi]
+                                r = page.rect
+                                nr = fitz.Rect(r.x0 + crop[3] * MM, r.y0 + crop[0] * MM,
+                                               r.x1 - crop[1] * MM, r.y1 - crop[2] * MM)
+                                if nr.width < 24 or nr.height < 24:
+                                    raise RuntimeError(
+                                        f"стр. {pi + 1}: поля слишком большие, "
+                                        f"остаток {nr.width:.0f}×{nr.height:.0f} pt")
+                                page.set_cropbox(nr)
+                        elif op == 4:    # шифрование
+                            _save_as(doc, out / p.name,
+                                     encryption=fitz.PDF_ENCRYPT_AES_256,
+                                     user_pw=pw_text, owner_pw=pw_text,
+                                     permissions=fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY,
+                                     garbage=3, deflate=True)
+                            ok += 1
+                            w.progress.emit(i, n)
+                            continue
+                        else:            # сжатие
+                            if do_subset:
+                                try:
+                                    doc.subset_fonts()
+                                except Exception as e:
+                                    w.log.emit(f"   шрифты: {e}")
+                            _save_as(doc, out / p.name, garbage=4, deflate=True, clean=True)
+                            ok += 1
+                            w.progress.emit(i, n)
+                            continue
+                        _save_as(doc, out / p.name, garbage=3, deflate=True)
+                        ok += 1
+                    finally:
+                        try:
+                            doc.close()
+                        except Exception:
+                            pass
+                except Exception as e:
+                    bad += 1
+                    w.log.emit(f"   ОШИБКА: {e}")
+                w.progress.emit(i, n)
+            w.log.emit(f"\nИтого: обработано {ok} из {n}" + (f", ошибок: {bad}" if bad else ""))
+        self._launch(job)
+
+    def _launch(self, job):
+        self.worker = Worker(job)
+        self.worker.log.connect(self.log.append)
+        self.worker.progress.connect(self.pb.setValue)
+        self.worker.finished_ok.connect(self._done)
+        self.worker.start()
+
+    def _done(self, ok, msg):
+        self.run.setEnabled(True)
+        self.log.append(msg)
+
+
 # ============================================================ главное окно
 
 class Main(QMainWindow):
@@ -1604,11 +2069,13 @@ class Main(QMainWindow):
         self.rename = RenameTab()
         self.convert = ConvertTab()
         self.stamp = StampTab()
+        self.batch = BatchTab()
         tabs = QTabWidget()
         tabs.addTab(self.editor, "📄 Редактор PDF")
         tabs.addTab(self.rename, "🏷 Пакетное переименование")
         tabs.addTab(self.convert, "🔄 Конвертация PDF ⇄ Word")
         tabs.addTab(self.stamp, "🖋 Пакетная печать")
+        tabs.addTab(self.batch, "🧰 Пакетные операции")
         self.setCentralWidget(tabs)
         self.tabs = tabs
         self.statusBar().showMessage(
@@ -1634,6 +2101,8 @@ class Main(QMainWindow):
             self.convert.add_paths(files)
         elif i == 3:
             self.stamp.add_paths(files)
+        elif i == 4:
+            self.batch.add_paths(files)
 
 
 if __name__ == "__main__":

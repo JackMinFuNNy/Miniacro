@@ -1,2 +1,2 @@
 # Miniacro
-clone adobe
+cloned adobe

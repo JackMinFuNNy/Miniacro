@@ -26,7 +26,8 @@ from pathlib import Path
 import fitz  # PyMuPDF
 
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF
-from PySide6.QtGui import QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence
+from PySide6.QtGui import (QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence,
+                           QShortcut)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QFileDialog, QListWidget, QListWidgetItem, QGraphicsView, QGraphicsScene,
@@ -34,7 +35,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QTextEdit, QProgressBar,
     QCheckBox, QGroupBox, QFormLayout, QDialog, QDialogButtonBox, QColorDialog,
-    QAbstractItemView, QShortcut,
+    QAbstractItemView,
 )
 
 PDF_EXT = {".pdf"}
@@ -123,19 +124,40 @@ def qpixmap(page: fitz.Page, zoom: float) -> QPixmap:
 
 def parse_ranges(s: str, n: int) -> list[list[int]]:
     out = []
-    for part in s.split(","):
+    for part in re.split(r"[,;]", s):
         part = part.strip()
         if not part:
             continue
         if "-" in part:
-            a, b = part.split("-", 1)
+            a, b = (t.strip() for t in part.split("-", 1))
             a, b = int(a), int(b)
         else:
             a = b = int(part)
+        if a > b:
+            a, b = b, a
         if not (1 <= a <= b <= n):
             raise ValueError(f"Диапазон вне документа: {part}")
         out.append(list(range(a - 1, b)))
+    if not out:
+        raise ValueError("Не указано ни одного диапазона")
     return out
+
+
+class FileDialogGuard:
+    """Счётчик открытых модальных диалогов (вложенные exec() ломают Qt-приложение)."""
+
+    _depth = 0
+
+    def __enter__(self):
+        FileDialogGuard._depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        FileDialogGuard._depth -= 1
+
+
+def dialog_open() -> bool:
+    return FileDialogGuard._depth > 0
 
 
 # ============================================================ план переименования
@@ -174,29 +196,54 @@ def build_plan(files, template, pattern, repl, prefix, suffix, case, tr, start):
 
 
 def apply_plan(plan, log: Path):
+    staged = []
+    try:
+        for s, d in plan:
+            t = s.with_name(f".__tmp_{uuid.uuid4().hex}{s.suffix}")
+            s.rename(t)
+            staged.append((t, d))
+    except OSError:
+        # откатываем уже перемещённое в временные имена
+        for t, s in staged:
+            try:
+                t.rename(s)
+            except OSError:
+                pass
+        raise
+    renamed = []
+    try:
+        for t, d in staged:
+            t.rename(d)
+            renamed.append(d)
+    except OSError as e:
+        raise RuntimeError(
+            f"{e}\nЧасть файлов уже переименована. Лог отката: {log}") from None
     with open(log, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["old", "new"])
         w.writerows((str(s.resolve()), str(d.resolve())) for s, d in plan)
-    staged = []
-    for s, d in plan:
-        t = s.with_name(f".__tmp_{uuid.uuid4().hex}{s.suffix}")
-        s.rename(t)
-        staged.append((t, d))
-    for t, d in staged:
-        t.rename(d)
 
 
-def undo_log(log: Path) -> int:
+def undo_log(log: Path) -> tuple[int, int]:
+    """Возвращает (откатано, пропущено)."""
     with open(log, encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))[::-1]
-    n = 0
+    n = skip = 0
     for r in rows:
-        new, old = Path(r["new"]), Path(r["old"])
+        try:
+            new, old = Path(r["new"]), Path(r["old"])
+        except KeyError:
+            skip += 1
+            continue
         if new.exists() and not old.exists():
-            new.rename(old)
-            n += 1
-    return n
+            try:
+                new.rename(old)
+                n += 1
+            except OSError:
+                skip += 1
+        else:
+            skip += 1
+    return n, skip
 
 
 # ============================================================ фоновый поток
@@ -359,26 +406,34 @@ class EditorTab(QWidget):
 
     # ---------- документ
     def open_pdf(self, path=None):
-        if not path:
-            f, _ = QFileDialog.getOpenFileName(self, "Открыть PDF", "", "PDF (*.pdf)")
-            if not f:
-                return
-            path = f
-        try:
-            doc = fitz.open(str(path))
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", str(e))
+        if dialog_open():
             return
-        if doc.needs_pass:
-            pwd, ok = QInputDialog.getText(self, "Пароль", "Документ защищён. Пароль:",
-                                           QLineEdit.Password)
-            if not ok or not doc.authenticate(pwd):
-                doc.close()
-                return QMessageBox.warning(self, "Пароль", "Не подошёл.")
+        with FileDialogGuard():
+            if not path:
+                f, _ = QFileDialog.getOpenFileName(self, "Открыть PDF", "", "PDF (*.pdf)")
+                if not f:
+                    return
+                path = f
+            try:
+                doc = fitz.open(str(path))
+            except Exception as e:
+                QMessageBox.critical(self, "Ошибка", str(e))
+                return
+            if doc.needs_pass:
+                pwd, ok = QInputDialog.getText(self, "Пароль", "Документ защищён. Пароль:",
+                                               QLineEdit.Password)
+                if not ok or not doc.authenticate(pwd):
+                    doc.close()
+                    QMessageBox.warning(self, "Пароль", "Не подошёл.")
+                    return
         try:
             if self.doc:
                 self.doc.close()
-            self.doc, self.path, self.undo = doc, Path(path), []
+            self.drop_staged()
+            self.scene.clear()
+            self.staged = None
+            self.undo = []
+            self.doc, self.path = doc, Path(path)
             self.refresh()
         except Exception as e:
             doc.close()
@@ -390,9 +445,9 @@ class EditorTab(QWidget):
         self.thumbs.clear()
         for i in range(len(self.doc)):
             self.thumbs.addItem(QListWidgetItem(str(i + 1)))
-        self._sync = False
         if len(self.doc):
-            self.thumbs.setCurrentRow(min(keep, len(self.doc) - 1))
+            self.thumbs.setCurrentRow(min(max(0, keep), len(self.doc) - 1))
+        self._sync = False
         self.fill_thumbs(0, self._token)
         self.show_page(self.thumbs.currentRow())
 
@@ -441,11 +496,19 @@ class EditorTab(QWidget):
         return True
 
     # ---------- страницы
+    def _rows(self) -> list[int]:
+        """Выбранные миниатюры (или текущая). Внутренние индексы страниц."""
+        n = len(self.doc) if self.doc else 0
+        rows = sorted({i.row() for i in self.thumbs.selectedIndexes() if i.row() < n})
+        return rows or [r for r in (self.thumbs.currentRow(),) if 0 <= r < n]
+
     def rotate(self, delta):
         if not self._need():
             return
+        rows = self._rows()
+        if not rows:
+            return
         self.push_undo()
-        rows = [i.row() for i in self.thumbs.selectedIndexes()] or [self.thumbs.currentRow()]
         for r in rows:
             p = self.doc[r]
             p.set_rotation((p.rotation + delta) % 360)
@@ -454,10 +517,13 @@ class EditorTab(QWidget):
     def del_page(self):
         if not self._need():
             return
-        rows = sorted([i.row() for i in self.thumbs.selectedIndexes()]
-                      or [self.thumbs.currentRow()], reverse=True)
-        if QMessageBox.question(self, "Удалить", f"Удалить страниц: {len(rows)}?") != QMessageBox.Yes:
+        rows = sorted(self._rows(), reverse=True)
+        if not rows:
             return
+        with FileDialogGuard():
+            if QMessageBox.question(self, "Удалить",
+                                    f"Удалить страниц: {len(rows)}?") != QMessageBox.Yes:
+                return
         self.push_undo()
         for r in rows:
             self.doc.delete_page(r)
@@ -467,6 +533,10 @@ class EditorTab(QWidget):
         if self._sync or self.doc is None:
             return
         order = [int(self.thumbs.item(i).text()) - 1 for i in range(self.thumbs.count())]
+        if sorted(order) != list(range(len(self.doc))):
+            # на всякий случай восстанавливаем корректный список миниатюр
+            self.refresh(self.thumbs.currentRow())
+            return
         if order == list(range(len(self.doc))):
             return
         self.push_undo()
@@ -477,21 +547,37 @@ class EditorTab(QWidget):
     def merge(self):
         if not self._need():
             return
-        fs, _ = QFileDialog.getOpenFileNames(self, "Добавить PDF", "", "PDF (*.pdf)")
+        with FileDialogGuard():
+            fs, _ = QFileDialog.getOpenFileNames(self, "Добавить PDF", "", "PDF (*.pdf)")
         if not fs:
             return
         self.push_undo()
+        added = 0
         for f in fs:
-            src = fitz.open(f)
+            try:
+                src = fitz.open(f)
+            except Exception as e:
+                QMessageBox.warning(self, "Пропущено", f"{Path(f).name}: {e}")
+                continue
+            if src.needs_pass:
+                src.close()
+                QMessageBox.warning(self, "Пропущено", f"{Path(f).name}: защищён паролем")
+                continue
             self.doc.insert_pdf(src)
+            added += len(src)
             src.close()
-        self.refresh(self.thumbs.currentRow())
+        if added:
+            self.refresh(len(self.doc) - added)
 
     def extract(self):
         if not self._need():
             return
-        rows = sorted([i.row() for i in self.thumbs.selectedIndexes()] or [self.thumbs.currentRow()])
-        f, _ = QFileDialog.getSaveFileName(self, "Сохранить выбранные страницы", "extract.pdf", "PDF (*.pdf)")
+        rows = sorted(self._rows())
+        if not rows:
+            return
+        with FileDialogGuard():
+            f, _ = QFileDialog.getSaveFileName(self, "Сохранить выбранные страницы",
+                                               "extract.pdf", "PDF (*.pdf)")
         if not f:
             return
         nd = fitz.open()
@@ -499,43 +585,53 @@ class EditorTab(QWidget):
             nd.insert_pdf(self.doc, from_page=r, to_page=r)
         nd.save(f, garbage=3, deflate=True)
         nd.close()
-        QMessageBox.information(self, "Готово", f"Сохранено страниц: {len(rows)}")
+        with FileDialogGuard():
+            QMessageBox.information(self, "Готово", f"Сохранено страниц: {len(rows)}")
 
     def split(self):
         if not self._need():
             return
-        s, ok = QInputDialog.getText(self, "Разрезать", "Диапазоны через запятую (напр. 1-3,4,5-8):",
-                                     text=f"1-{len(self.doc)}")
-        if not ok:
-            return
-        d = QFileDialog.getExistingDirectory(self, "Куда сохранить части")
+        with FileDialogGuard():
+            s, ok = QInputDialog.getText(self, "Разрезать",
+                                         "Диапазоны через запятую (напр. 1-3,4,5-8):",
+                                         text=f"1-{len(self.doc)}")
+            if not ok:
+                return
+            try:
+                parts = parse_ranges(s, len(self.doc))
+            except Exception as e:
+                QMessageBox.warning(self, "Диапазоны", str(e))
+                return
+            d = QFileDialog.getExistingDirectory(self, "Куда сохранить части")
         if not d:
             return
-        try:
-            parts = parse_ranges(s, len(self.doc))
-        except Exception as e:
-            return QMessageBox.warning(self, "Диапазоны", str(e))
-        stem = self.path.stem if self.path else "part"
+        stem = sanitize(self.path.stem) if self.path else "part"
         for k, pages in enumerate(parts, 1):
             nd = fitz.open()
             for p in pages:
                 nd.insert_pdf(self.doc, from_page=p, to_page=p)
             nd.save(str(Path(d) / f"{stem}_{k:03}.pdf"), garbage=3, deflate=True)
             nd.close()
-        QMessageBox.information(self, "Готово", f"Создано файлов: {len(parts)}")
+        with FileDialogGuard():
+            QMessageBox.information(self, "Готово", f"Создано файлов: {len(parts)}")
 
     # ---------- картинка
     def pick_image(self):
         if not self._need():
             return
-        f, _ = QFileDialog.getOpenFileName(self, "Картинка", "",
-                                           "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)")
+        with FileDialogGuard():
+            f, _ = QFileDialog.getOpenFileName(self, "Картинка", "",
+                                               "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)")
         if not f:
             return
         self.drop_staged()
+        pm = QPixmap(f)
+        if pm.isNull():
+            self.info.setText("Не удалось загрузить изображение")
+            return
         self.staged_file = f
-        self.staged_orig = QPixmap(f)
-        self.staged = ImageItem(self.staged_orig)
+        self.staged_orig = pm
+        self.staged = ImageItem(pm)
         self.scene.addItem(self.staged)
         self.staged.setPos(40, 40)
         self.iw.blockSignals(True)
@@ -560,8 +656,11 @@ class EditorTab(QWidget):
     def commit_image(self):
         if not (self.staged and self._need()):
             return
+        row = self.thumbs.currentRow()
+        if not (0 <= row < len(self.doc)):
+            return
         r = self.staged.sceneBoundingRect()
-        page = self.doc[self.thumbs.currentRow()]
+        page = self.doc[row]
         rect = fitz.Rect(r.left() / self.zoom, r.top() / self.zoom,
                          r.right() / self.zoom, r.bottom() / self.zoom)
         if page.rotation:
@@ -569,7 +668,7 @@ class EditorTab(QWidget):
         self.push_undo()
         page.insert_image(rect, filename=self.staged_file, keep_proportion=True, overlay=True)
         self.drop_staged()
-        self.show_page(self.thumbs.currentRow())
+        self.show_page(row)
 
     # ---------- текст
     def set_text_mode(self, on):
@@ -579,14 +678,18 @@ class EditorTab(QWidget):
     def canvas_click(self, pt: QPointF):
         if not self.text_mode or not self._need():
             return
-        dlg = TextDialog(self)
-        if dlg.exec() != QDialog.Accepted:
+        row = self.thumbs.currentRow()
+        if not (0 <= row < len(self.doc)):
             return
-        text = dlg.txt.toPlainText()
+        with FileDialogGuard():
+            dlg = TextDialog(self)
+            if dlg.exec() != QDialog.Accepted:
+                return
+            text = dlg.txt.toPlainText()
         if not text.strip():
             return
         size, col = dlg.size.value(), dlg.color
-        page = self.doc[self.thumbs.currentRow()]
+        page = self.doc[row]
         font = find_font()
         self.push_undo()
         x, y = pt.x() / self.zoom, pt.y() / self.zoom
@@ -595,14 +698,22 @@ class EditorTab(QWidget):
             if page.rotation:
                 p *= page.derotation_matrix
             kw = dict(fontsize=size, color=(col.redF(), col.greenF(), col.blueF()))
+            ok = False
             if font:
-                kw.update(fontname="TT0", fontfile=font)
-            else:
-                kw.update(fontname="helv")
-            page.insert_text(p, line, **kw)
+                try:
+                    page.insert_text(p, line, fontname="TT0", fontfile=font, **kw)
+                    ok = True
+                except Exception:
+                    ok = False
+            if not ok:
+                try:
+                    page.insert_text(p, line, fontname="helv", **kw)
+                except Exception as e:
+                    QMessageBox.warning(self, "Текст", f"Не удалось вставить: {e}")
+                    break
             y += size * 1.25
         self.tbtn.setChecked(False)
-        self.show_page(self.thumbs.currentRow())
+        self.show_page(row)
 
     # ---------- зум и сохранение
     def zoom_by(self, d):
@@ -612,28 +723,54 @@ class EditorTab(QWidget):
     def save(self):
         if not self._need():
             return
-        if self.path and self.doc.can_save_incrementally():
-            self.doc.saveIncr()
-            QMessageBox.information(self, "Сохранено", str(self.path))
-        else:
-            self.save_as()
+        try:
+            if self.path and self.doc.can_save_incrementally():
+                self.doc.saveIncr()
+                msg, box = str(self.path), QMessageBox.information
+            else:
+                self.save_as()
+                return
+        except Exception as e:
+            msg, box = f"{type(e).__name__}: {e}", QMessageBox.critical
+        with FileDialogGuard():
+            box(self, "Сохранено" if box is QMessageBox.information else "Ошибка", msg)
 
     def save_as(self):
         if not self._need():
             return
-        f, _ = QFileDialog.getSaveFileName(self, "Сохранить как",
-                                           str(self.path or "document.pdf"), "PDF (*.pdf)")
+        with FileDialogGuard():
+            f, _ = QFileDialog.getSaveFileName(self, "Сохранить как",
+                                               str(self.path or "document.pdf"), "PDF (*.pdf)")
         if not f:
             return
         target = Path(f)
+        if target.suffix.lower() != ".pdf":
+            target = target.with_suffix(".pdf")
         tmp = target.with_name(target.stem + ".__tmp__.pdf")
-        self.doc.save(str(tmp), garbage=3, deflate=True)
-        self.doc.close()
-        os.replace(tmp, target)
-        self.doc = fitz.open(str(target))
-        self.path, self.undo = target, []
-        self.refresh(self.thumbs.currentRow())
-        QMessageBox.information(self, "Сохранено", str(target))
+        old_doc, old_path = self.doc, self.path
+        try:
+            self.doc.save(str(tmp), garbage=3, deflate=True)
+            self.doc.close()
+            self.doc = None
+            os.replace(tmp, target)
+            self.doc = fitz.open(str(target))
+            self.path, self.undo = target, []
+            self.refresh(self.thumbs.currentRow())
+            msg, box = str(target), QMessageBox.information
+        except Exception as e:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self.doc is None:
+                try:
+                    self.doc = old_doc
+                    self.path = old_path
+                except Exception:
+                    pass
+            msg, box = f"{type(e).__name__}: {e}", QMessageBox.critical
+        with FileDialogGuard():
+            box(self, "Сохранено" if box is QMessageBox.information else "Ошибка", msg)
 
 
 # ============================================================ переименование

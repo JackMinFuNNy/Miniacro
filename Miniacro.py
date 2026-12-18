@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.18-desktop
+VERSION: 2026.12.18-desktop.2
 Вкладки: редактор PDF, пакетное переименование, конвертация PDF ⇄ Word,
 пакетная печать, пакетные операции.
 Зависимости:
@@ -14,6 +14,7 @@ VERSION: 2026.12.18-desktop
 from __future__ import annotations
 
 import csv
+from collections import OrderedDict
 from contextlib import contextmanager
 import json
 import math
@@ -46,7 +47,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QTextEdit, QProgressBar,
     QCheckBox, QGroupBox, QFormLayout, QDialog, QDialogButtonBox, QColorDialog,
-    QAbstractItemView, QStackedWidget,
+    QAbstractItemView, QStackedWidget, QSizePolicy,
 )
 
 PDF_EXT = {".pdf"}
@@ -250,9 +251,9 @@ def has_non_ascii(s: str) -> bool:
 
 def qpixmap(page: fitz.Page, zoom: float) -> QPixmap:
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    img = QImage(pix.samples, pix.width, pix.height, pix.stride,
-                 QImage.Format_RGB888).copy()
-    return QPixmap.fromImage(img)
+    # Копируем буфер MuPDF в память Qt один раз, пока pix ещё жив.
+    img = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
+    return QPixmap.fromImage(img.copy())
 
 
 def parse_ranges(s: str, n: int) -> list[list[int]]:
@@ -599,6 +600,16 @@ class Worker(QThread):
     def __init__(self, fn):
         super().__init__()
         self.fn = fn
+        self._last_progress = 0.0
+
+    def report_progress(self, current, total):
+        # Не заставляем интерфейс перерисовывать индикатор для каждого мелкого PDF.
+        now = time.monotonic()
+        if current == total or now - self._last_progress >= 0.025:
+            self.progress.emit(current, total)
+            self._last_progress = now
+            if current < total:
+                time.sleep(0.001)
 
     def run(self):
         try:
@@ -662,6 +673,24 @@ class TextDialog(QDialog):
             self.cbtn.setStyleSheet(f"background:{c.name()}")
 
 
+class PageInfo(QLabel):
+    """Длинное имя не растягивает окно. Полный текст виден при наведении."""
+
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText("Файл не открыт")
+
+    def setText(self, text):
+        self.setToolTip(text)
+        super().setText(self.fontMetrics().elidedText(text, Qt.ElideMiddle, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.toolTip())
+
+
 class EditorTab(QWidget):
     def __init__(self):
         super().__init__()
@@ -677,7 +706,13 @@ class EditorTab(QWidget):
         self.redact_mode = False
         self.redact_anchor = None
         self._sync = False
-        self._token = 0
+        self._pages = OrderedDict()
+        self._page_bytes = 0
+        self._pending_thumbs = OrderedDict()
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.setTimerType(Qt.PreciseTimer)
+        self._thumb_timer.timeout.connect(self.fill_thumbs)
         self._full_save = False
         self._protected = False
 
@@ -700,9 +735,8 @@ class EditorTab(QWidget):
             b = QPushButton(text)
             b.clicked.connect(slot)
             r2.addWidget(b)
-        self.info = QLabel("Файл не открыт")
-        r2.addWidget(self.info)
-        r2.addStretch()
+        self.info = PageInfo()
+        r2.addWidget(self.info, 1)
         root.addLayout(r2)
 
         r3 = QHBoxLayout()
@@ -734,7 +768,9 @@ class EditorTab(QWidget):
 
         self.thumbs = QListWidget()
         self.thumbs.setIconSize(QSize(86, 116))
-        self.thumbs.setFixedWidth(120)
+        self.thumbs.setFixedWidth(136)
+        self.thumbs.setUniformItemSizes(True)
+        self.thumbs.setVerticalScrollMode(QAbstractItemView.ScrollPerItem)
         self.thumbs.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.thumbs.setDragDropMode(QAbstractItemView.InternalMove)
         self.thumbs.currentRowChanged.connect(lambda i: None if self._sync else self.show_page(i))
@@ -801,31 +837,80 @@ class EditorTab(QWidget):
                 self.path = None
             QMessageBox.critical(self, "Ошибка", str(e))
 
-    def refresh(self, keep=0):
-        if self.doc is None:
-            return
-        self._sync = True
-        self._token += 1
-        self.thumbs.clear()
-        for i in range(len(self.doc)):
-            self.thumbs.addItem(QListWidgetItem(str(i + 1)))
-        if len(self.doc):
-            self.thumbs.setCurrentRow(min(max(0, keep), len(self.doc) - 1))
-        self._sync = False
-        self.fill_thumbs(0, self._token)
-        self.show_page(self.thumbs.currentRow())
+    def _invalidate_pages(self):
+        self._pages.clear()
+        self._page_bytes = 0
 
-    def fill_thumbs(self, start, token):
-        if self.doc is None or token != self._token:
+    def _page_pixmap(self, row):
+        # Кэш принадлежит только открытой версии документа.
+        key = (row, self.zoom)
+        if key in self._pages:
+            self._pages.move_to_end(key)
+            return self._pages[key]
+        pm = qpixmap(self.doc[row], self.zoom)
+        limit = 24 * 1024 * 1024
+        size = pm.width() * pm.height() * 4
+        if size <= limit:
+            while self._pages and (self._page_bytes + size > limit or len(self._pages) >= 4):
+                _, old = self._pages.popitem(last=False)
+                self._page_bytes -= old.width() * old.height() * 4
+            self._pages[key] = pm
+            self._page_bytes += size
+        return pm
+
+    def refresh(self, keep=0):
+        self._thumb_timer.stop()
+        self._pending_thumbs.clear()
+        self._invalidate_pages()
+        self._sync = True
+        self.thumbs.clear()
+        count = len(self.doc) if self.doc is not None else 0
+        for i in range(count):
+            item = QListWidgetItem(str(i + 1))
+            item.setSizeHint(QSize(112, 116))
+            self.thumbs.addItem(item)
+        if count:
+            self.thumbs.setCurrentRow(min(max(0, keep), count - 1))
+        self._sync = False
+        self.show_page(self.thumbs.currentRow())
+        self._pending_thumbs = OrderedDict.fromkeys(range(count))
+        self._schedule_thumbs()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_thumbs()
+
+    def hideEvent(self, event):
+        self._thumb_timer.stop()
+        super().hideEvent(event)
+
+    def _schedule_thumbs(self):
+        if self._pending_thumbs and self.isVisible() and self.isEnabled():
+            self._thumb_timer.start(1)
+
+    def fill_thumbs(self):
+        if (self.doc is None or self.doc.is_closed or not self.isVisible()
+                or not self.isEnabled()):
             return
-        end = min(start + 20, self.thumbs.count())
-        for i in range(start, end):
+        # Сначала видимые страницы. Между порциями Qt обрабатывает ввод.
+        first = self.thumbs.verticalScrollBar().value()
+        visible = range(first, first + self.thumbs.viewport().height() // 116 + 2)
+        deadline = time.monotonic() + 0.004
+        while self._pending_thumbs:
+            row = next((i for i in visible if i in self._pending_thumbs), None)
+            if row is None:
+                row, _ = self._pending_thumbs.popitem(last=False)
+            else:
+                del self._pending_thumbs[row]
             try:
-                self.thumbs.item(i).setIcon(QIcon(qpixmap(self.doc[i], 0.13)))
+                page = self.doc[row]
+                scale = min(86 / max(page.rect.width, 1), 116 / max(page.rect.height, 1), 0.13)
+                self.thumbs.item(row).setIcon(QIcon(qpixmap(page, scale)))
             except Exception:
                 pass
-        if end < self.thumbs.count():
-            QTimer.singleShot(0, lambda: self.fill_thumbs(end, token))
+            if time.monotonic() >= deadline:
+                break
+        self._schedule_thumbs()
 
     def show_page(self, i: int):
         self.drop_staged()
@@ -834,14 +919,20 @@ class EditorTab(QWidget):
         if self.doc is None or i < 0 or i >= len(self.doc):
             self.info.setText("Файл не открыт")
             return
-        pm = qpixmap(self.doc[i], self.zoom)
-        self.scene.addPixmap(pm)
+        pm = self._page_pixmap(i)
+        self.scene.addPixmap(pm).setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
         self.scene.setSceneRect(0, 0, pm.width(), pm.height())
-        self.info.setText(f"{self.path.name if self.path else 'новый'} — стр. {i+1}/{len(self.doc)}"
-                          f" — {int(self.zoom*100)}%   (Ctrl+колесо = зум)")
+        name = self.path.name if self.path else "новый"
+        self.info.setText(f"Стр. {i+1}/{len(self.doc)}  ·  {self.zoom:.0%}  ·  {name}")
 
     def push_undo(self):
         if self.doc:
+            self._invalidate_pages()
+            row = self.thumbs.currentRow()
+            if 0 <= row < self.thumbs.count():
+                self.thumbs.item(row).setIcon(QIcon())
+                self._pending_thumbs[row] = None
+                self._schedule_thumbs()
             try:
                 self.undo_stack.append(self.doc.tobytes(deflate=True))
                 del self.undo_stack[:-8]
@@ -1195,7 +1286,10 @@ class EditorTab(QWidget):
         self.show_page(row)
 
     def zoom_by(self, d):
-        self.zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
+        zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
+        if zoom == self.zoom:
+            return
+        self.zoom = zoom
         self.show_page(self.thumbs.currentRow())
 
     def save(self):
@@ -1709,7 +1803,7 @@ class ConvertTab(QWidget):
                     except Exception as e:
                         bad += 1
                         w.log.emit(f"   ОШИБКА: {e}")
-                    w.progress.emit(i, n)
+                    w.report_progress(i, n)
                 if bad:
                     raise RuntimeError(f"Не удалось конвертировать файлов: {bad} из {n}")
                 w.log.emit(f"Готово. Ошибок: {bad}")
@@ -1742,7 +1836,7 @@ class ConvertTab(QWidget):
                     except Exception as e:
                         bad += 1
                         w.log.emit(f"   ОШИБКА: {e}")
-                    w.progress.emit(i, n)
+                    w.report_progress(i, n)
                 if bad:
                     raise RuntimeError(f"Не удалось конвертировать файлов: {bad} из {n}")
                 w.log.emit(f"Готово. Ошибок: {bad}")
@@ -1808,7 +1902,7 @@ class ConvertTab(QWidget):
                         else:
                             failed.append(p)
                             w.log.emit("      Не удалось создать PDF")
-                        w.progress.emit(k + j + 1, n)
+                        w.report_progress(k + j + 1, n)
                 else:
                     ok += len(good)
                     good_set = set(good)
@@ -1816,7 +1910,7 @@ class ConvertTab(QWidget):
                         if p not in good_set:
                             failed.append(p)
                             w.log.emit(f"   НЕ СОЗДАН: {p.name}")
-                    w.progress.emit(min(k + CHUNK, n), n)
+                    w.report_progress(min(k + CHUNK, n), n)
                 k += CHUNK
             w.log.emit(f"\nГотово. Успешно: {ok} / {n}")
             if failed:
@@ -2117,7 +2211,7 @@ class StampTab(QWidget):
         else:
             self.stamp_path = None
             self.stamp_btn.setText("🖼 Печать: не выбрана")
-        self.render_page()
+        self._update_ghost()
 
     def _reload_list(self):
         cur = self.file_list.currentRow()
@@ -2219,7 +2313,7 @@ class StampTab(QWidget):
         page = self.doc[self.cur_page]
         self._apply_rotation_to_page(page)
         pm = qpixmap(page, self.zoom)
-        self.scene.addPixmap(pm)
+        self.scene.addPixmap(pm).setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
         self.scene.setSceneRect(0, 0, pm.width(), pm.height())
         if self.stamp_path:
             self._draw_stamp_ghost(page)
@@ -2255,6 +2349,16 @@ class StampTab(QWidget):
         item.setZValue(10)
         self.scene.addItem(item)
 
+    def _update_ghost(self):
+        # Положение и размер печати не меняют фон PDF.
+        if self.doc is None or self.doc.is_closed:
+            return
+        for item in self.scene.items():
+            if item.zValue() == 10:
+                self.scene.removeItem(item)
+        if self.stamp_path:
+            self._draw_stamp_ghost(self.doc[self.cur_page])
+
     def on_canvas_click(self, pt: QPointF):
         if self.doc is None:
             return
@@ -2265,19 +2369,19 @@ class StampTab(QWidget):
         self.pos_cx, self.pos_cy = cx, cy
         self.sx.blockSignals(True); self.sx.setValue(cx); self.sx.blockSignals(False)
         self.sy.blockSignals(True); self.sy.setValue(cy); self.sy.blockSignals(False)
-        self.render_page()
+        self._update_ghost()
 
     def on_spin_changed(self):
         self.pos_cx = self.sx.value()
         self.pos_cy = self.sy.value()
         self.pos_w = self.sw.value()
         self.pos_h = self.sh.value()
-        self.render_page()
+        self._update_ghost()
 
     def on_stretch_toggled(self, on: bool):
         self.stretch = on
         self.sh.setEnabled(on)
-        self.render_page()
+        self._update_ghost()
 
     def change_page(self, delta: int):
         if self.doc is None:
@@ -2300,7 +2404,10 @@ class StampTab(QWidget):
         self.render_page()
 
     def zoom_by(self, d: int):
-        self.zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
+        zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
+        if zoom == self.zoom:
+            return
+        self.zoom = zoom
         self.render_page()
 
     def pick_stamp(self):
@@ -2316,7 +2423,7 @@ class StampTab(QWidget):
         self.stamp_path = f
         self.stamp_ratio = pm.height() / max(1, pm.width())
         self.stamp_btn.setText(f"🖼 Печать: {Path(f).name}")
-        self.render_page()
+        self._update_ghost()
 
     def pick_out(self):
         d = QFileDialog.getExistingDirectory(self, "Куда сохранить", last_dir("out"))
@@ -2433,7 +2540,7 @@ class StampTab(QWidget):
                             pass
                 except Exception as e:
                     w.log.emit(f"   ОШИБКА: {e}")
-                w.progress.emit(i, n)
+                w.report_progress(i, n)
             w.result_count.emit(ok)
             w.log.emit(f"\nИтого: {ok} из {n}")
             if ok != n and not w.isInterruptionRequested():
@@ -2891,7 +2998,7 @@ class BatchTab(QWidget):
                             src.close()
                     except Exception as e:
                         w.log.emit(f"   ОШИБКА: {e}")
-                    w.progress.emit(i, len(files))
+                    w.report_progress(i, len(files))
                 total = len(dst)
                 if w.isInterruptionRequested():
                     dst.close()
@@ -3079,7 +3186,7 @@ class BatchTab(QWidget):
                         counter['num'] = first_number
                         bad += 1
                         w.log.emit(f"   ОШИБКА: {e}")
-                    w.progress.emit(i, n)
+                    w.report_progress(i, n)
             finally:
                 if wmi_tmp:
                     try:
@@ -3118,7 +3225,8 @@ class Main(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("MiniAcro — PDF-комбайн")
-        self.resize(1300, 860)
+        available = self.screen().availableGeometry().size()
+        self.resize(QSize(1300, 860).boundedTo(available - QSize(24, 60)))
         self.setAcceptDrops(True)
         self.editor = EditorTab()
         self.rename = RenameTab()
@@ -3152,7 +3260,7 @@ class Main(QMainWindow):
         self.setAcceptDrops(False)
         for i in range(self.tabs.count()):
             self.tabs.setTabEnabled(i, self.tabs.widget(i) is active)
-        self.editor._token += 1
+        self.editor._thumb_timer.stop()
         self.rename._preview_timer.stop()
         active.worker.finished.connect(self._job_finished)
 
@@ -3162,8 +3270,7 @@ class Main(QMainWindow):
         self.setAcceptDrops(True)
         for i in range(self.tabs.count()):
             self.tabs.setTabEnabled(i, True)
-        if self.editor.doc is not None:
-            self.editor.fill_thumbs(0, self.editor._token)
+        self.editor._schedule_thumbs()
         if self.rename.files:
             self.rename._schedule_preview()
 

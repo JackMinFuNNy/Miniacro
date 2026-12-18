@@ -20,6 +20,12 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] != target:
         raise RuntimeError(f"Unexpected architecture: {machine}, {target}")
     print(target, platform.platform(), sys.version, flush=True)
+    # Run GUI checks before packaging. The archive is also launched below.
+    gui = [sys.executable, "-u", "perf_gui.py"]
+    if os_name == "Linux" and not os.environ.get("DISPLAY"):
+        gui = ["xvfb-run", "-a"] + gui
+    subprocess.run(gui, check=True, timeout=300)
+    print("PASS:", target, "GUI, rendering and batch", flush=True)
     command = [sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm",
                "--windowed", "--name", "MiniAcro", "--collect-data", "docx",
                "--collect-all", "pymupdf", "--exclude-module", "tkinter"]

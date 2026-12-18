@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026-12-18-fix3
+VERSION: 2026.12.18-desktop
 Вкладки: редактор PDF, пакетное переименование, конвертация PDF ⇄ Word,
 пакетная печать, пакетные операции.
 Зависимости:
     pip install PySide6 PyMuPDF
     # опционально: pip install pdf2docx docx2pdf Pillow
     # для DOCX -> PDF без MS Office нужен LibreOffice
-Требуется Python 3.9+.
+Для запуска из исходников рекомендуется Python 3.12 и pip install -r requirements.txt.
 Проверка целостности без запуска окна:
     python Miniacro.py --selftest
 """
@@ -29,8 +29,14 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-import fitz  # PyMuPDF
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF, QSettings
+# В оконном приложении Windows потоки могут отсутствовать, в том числе у библиотек.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+import pymupdf as fitz
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF, QSettings, QStandardPaths
 from PySide6.QtGui import (QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence,
                            QShortcut)
 from PySide6.QtWidgets import (
@@ -49,6 +55,12 @@ IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".webp"}
 PRESETS_FILE = Path.home() / ".mini.acro_stamps.json"
 SETTINGS = QSettings("MiniAcro", "MiniAcro")
 MM = 72.0 / 25.4
+
+
+def default_output(name: str) -> Path:
+    # При запуске из Finder текущей папкой может оказаться корень диска.
+    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+    return (Path(docs) if docs else Path.home()) / "MiniAcro" / name
 
 
 def fmt_size(n: int) -> str:
@@ -187,13 +199,30 @@ def pdf_fields(p: Path) -> tuple[str, str, str]:
                 pass
 
 
+def office_environment():
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        # Внешнему LibreOffice нужны системные библиотеки, а не копии Qt из сборки.
+        for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            original = env.get(key + "_ORIG")
+            if original:
+                env[key] = original
+            else:
+                env.pop(key, None)
+        for key in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML2_IMPORT_PATH"):
+            env.pop(key, None)
+    return env
+
+
 def find_soffice() -> str | None:
     for c in ("soffice", "libreoffice"):
         if w := shutil.which(c):
             return w
     for c in (r"C:\Program Files\LibreOffice\program\soffice.exe",
               r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-              "/Applications/LibreOffice.app/Contents/MacOS/soffice"):
+              "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+              str(Path.home() / "Applications/LibreOffice.app/Contents/MacOS/soffice"),
+              "/snap/bin/libreoffice", "/usr/lib/libreoffice/program/soffice"):
         if Path(c).exists():
             return c
     return None
@@ -205,7 +234,11 @@ def find_font() -> str | None:
               "/Library/Fonts/Arial.ttf",
               "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
               "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-              "/usr/share/fonts/TTF/DejaVuSans.ttf"):
+              "/usr/share/fonts/TTF/DejaVuSans.ttf",
+              "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+              "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+              "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+              "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"):
         if Path(c).exists():
             return c
     return None
@@ -1488,7 +1521,7 @@ class ConvertTab(QWidget):
         self.mode.currentIndexChanged.connect(self.sync_mode)
         self.engine = QComboBox()
         self.engine.addItems(["auto", "libreoffice", "word"])
-        self.out = QLineEdit(str(Path.cwd() / "output"))
+        self.out = QLineEdit(str(default_output("output")))
         ob = QPushButton("Обзор…")
         ob.clicked.connect(self.pick_out)
         oh = QHBoxLayout()
@@ -1689,7 +1722,7 @@ class ConvertTab(QWidget):
                 if platform.system() == "Linux":
                     raise RuntimeError(
                         "docx2pdf работает только на Windows/macOS (нужен "
-                        "установленный MS Word / Pages). На Linux установи "
+                        "установленный MS Word). На Linux установи "
                         "LibreOffice и выбери движок libreoffice.")
                 try:
                     from docx2pdf import convert
@@ -1732,7 +1765,8 @@ class ConvertTab(QWidget):
                            "--headless", "--norestore", "--convert-to", "pdf",
                            "--outdir", str(dest), *(str(p.resolve()) for p in batch)]
                     try:
-                        result = subprocess.run(cmd, capture_output=True, timeout=timeout)
+                        result = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                                                env=office_environment())
                     except subprocess.TimeoutExpired:
                         return None
                     if result.returncode:
@@ -1942,7 +1976,7 @@ class StampTab(QWidget):
         root.addWidget(sp, 1)
         bot = QHBoxLayout()
         bot.addWidget(QLabel("Куда:"))
-        self.out_edit = QLineEdit(str(Path.cwd() / "stamped"))
+        self.out_edit = QLineEdit(str(default_output("stamped")))
         bot.addWidget(self.out_edit, 1)
         ob = QPushButton("Обзор…")
         ob.clicked.connect(self.pick_out)
@@ -2497,7 +2531,7 @@ class BatchTab(QWidget):
         root.addWidget(self.list, 1)
         bot = QHBoxLayout()
         bot.addWidget(QLabel("Куда:"))
-        self.out_edit = QLineEdit(str(Path.cwd() / "batch_out"))
+        self.out_edit = QLineEdit(str(default_output("batch_out")))
         bot.addWidget(self.out_edit, 1)
         ob = QPushButton("Обзор…")
         ob.clicked.connect(self.pick_out)
@@ -3594,10 +3628,62 @@ def selftest() -> int:
     return 1 if failed else 0
 
 
+def desktop_check(app, win):
+    """Проверка собранной программы с настоящим окном и временным документом."""
+    from docx import Document
+    from pdf2docx import Converter
+    from PIL import Image
+
+    app.processEvents()
+    print("Qt:", app.platformName(), "OS:", platform.platform())
+    assert win.isVisible() and win.tabs.count() == 5 and not win.grab().isNull()
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        path = folder / "Тест запуска.pdf"
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((60, 75), "MiniAcro desktop")
+            pdf.save(str(path))
+        try:
+            win.editor.open_pdf(str(path))
+            assert win.editor.doc is not None and win.editor.thumbs.count() == 1
+            win.editor.rotate(90)
+            assert win.editor.doc[0].rotation == 90
+            win.editor.do_undo()
+            assert win.editor.doc[0].rotation == 0
+            win.editor.do_redo()
+            assert win.editor.doc[0].rotation == 90
+        finally:
+            if win.editor.doc is not None:
+                win.editor.doc.close()
+                win.editor.doc = None
+        image = folder / "image.png"
+        Image.new("RGB", (40, 20), "red").save(image)
+        assert image_ratio(str(image)) == 0.5
+        target = folder / "Тест.docx"
+        converter = Converter(str(path))
+        try:
+            converter.convert(str(target))
+        finally:
+            converter.close()
+        assert "MiniAcro" in Document(target)._element.xml
+    win.close()
+    print("PASS: native window, PDF, rotation, undo/redo, image and DOCX")
+    return 0
+
+
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     app = QApplication(sys.argv)
     win = Main()
     win.show()
+    if "--desktop-check" in sys.argv:
+        sys.exit(desktop_check(app, win))
+    if len(sys.argv) > 1:
+        document = Path(sys.argv[1])
+        if document.suffix.lower() == ".pdf" and document.is_file():
+            win.editor.open_pdf(str(document))
     sys.exit(app.exec())

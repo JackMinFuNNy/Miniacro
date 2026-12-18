@@ -1,8 +1,7 @@
-PySide6
-PyMuPDF
-# опционально — конвертация PDF -> DOCX:
-pdf2docx
-# опционально — конвертация DOCX -> PDF через установленный MS Word:
-docx2pdf
-# для DOCX -> PDF без MS Word нужен LibreOffice (soffice) — ставится отдельно,
-# не через pip: https://www.libreoffice.org/download/
+PySide6-Essentials==6.8.3
+PyMuPDF==1.26.7
+Pillow>=11.3,<13
+pdf2docx==0.5.13
+numpy==2.2.6
+opencv-python-headless==4.11.0.86
+docx2pdf==0.1.8 ; sys_platform == "win32" or sys_platform == "darwin"

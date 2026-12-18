@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.18-desktop.2
+VERSION: 2026.12.18-desktop.3
 Вкладки: редактор PDF, пакетное переименование, конвертация PDF ⇄ Word,
 пакетная печать, пакетные операции.
 Зависимости:
@@ -622,6 +622,49 @@ class Worker(QThread):
             self.finished_ok.emit(False, f"{type(e).__name__}: {e}")
 
 
+def picture_bytes(path):
+    from PySide6.QtCore import QBuffer, QIODevice
+    image = QImage(str(path))
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    if image.isNull() or not image.save(buf, "PNG"):
+        raise ValueError("Не удалось прочитать изображение")
+    return bytes(buf.data())
+
+
+def angle_field():
+    spin = QDoubleSpinBox()
+    spin.setRange(-360, 360)
+    spin.setDecimals(1)
+    spin.setSuffix("°")
+    spin.setToolTip("Угол картинки в градусах. Положительные значения поворачивают по часовой стрелке.")
+    return spin
+
+
+def put_picture(page, data, cx, cy, width, height, angle):
+    """Visible page coordinates in points. Rotate the PDF placement without resampling."""
+    rotation = page.rotation
+    center = fitz.Point(cx, cy) * page.derotation_matrix
+    turn = (rotation - angle) % 360
+    bounds = fitz.Rect(-width/2, -height/2, width/2, height/2) * fitz.Matrix(turn)
+    rect = bounds + (center.x, center.y, center.x, center.y)
+    if not rect.intersects(page.rect * page.derotation_matrix):
+        raise ValueError("Картинка за пределами листа. Передвиньте её на страницу.")
+    if not turn % 90:
+        page.insert_image(rect, rotate=int(turn), stream=data, keep_proportion=False, overlay=True)
+        return
+    with fitz.open() as layer:
+        sheet = layer.new_page(width=width, height=height)
+        sheet.insert_image(sheet.rect, stream=data, keep_proportion=False)
+        if rotation:
+            page.set_rotation(0)
+        try:
+            page.show_pdf_page(rect, layer, 0, rotate=turn, keep_proportion=False, overlay=True)
+        finally:
+            if rotation:
+                page.set_rotation(rotation)
+
+
 class ImageItem(QGraphicsPixmapItem):
     def __init__(self, pm):
         super().__init__(pm)
@@ -632,6 +675,12 @@ class ImageItem(QGraphicsPixmapItem):
 class PageView(QGraphicsView):
     clicked = Signal(QPointF)
     zoom_delta = Signal(int)
+    dragged = Signal(QPointF)
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton:
+            self.dragged.emit(self.mapToScene(e.position().toPoint()))
+        super().mouseMoveEvent(e)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -657,8 +706,11 @@ class TextDialog(QDialog):
         self.size.setRange(4, 200)
         self.size.setValue(14)
         self.cbtn = QPushButton("Выбрать цвет…")
+        self.cbtn.setToolTip("Выбрать цвет надписи")
         self.cbtn.clicked.connect(self.pick)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setToolTip("Вставить надпись")
+        bb.button(QDialogButtonBox.Cancel).setToolTip("Закрыть без вставки")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay.addRow("Текст:", self.txt)
@@ -697,10 +749,11 @@ class EditorTab(QWidget):
         self.doc: fitz.Document | None = None
         self.path: Path | None = None
         self.zoom = 1.5
-        self.undo_stack: list[bytes] = []
-        self.redo_stack: list[bytes] = []
+        self._revision = self._saved = object()
+        self.undo_stack: list[tuple[object, bytes]] = []
+        self.redo_stack: list[tuple[object, bytes]] = []
         self.staged: ImageItem | None = None
-        self.staged_file: str | None = None
+        self.image_data = None
         self.staged_orig: QPixmap | None = None
         self.text_mode = False
         self.redact_mode = False
@@ -743,18 +796,7 @@ class EditorTab(QWidget):
         b = QPushButton("🖼 Картинка…")
         b.clicked.connect(self.pick_image)
         r3.addWidget(b)
-        r3.addWidget(QLabel("ширина, pt:"))
-        self.iw = QSpinBox()
-        self.iw.setRange(5, 3000)
-        self.iw.setValue(200)
-        self.iw.valueChanged.connect(self.resize_staged)
-        r3.addWidget(self.iw)
-        b = QPushButton("✔ Применить картинку")
-        b.clicked.connect(self.commit_image)
-        r3.addWidget(b)
-        b = QPushButton("✖ Убрать")
-        b.clicked.connect(self.drop_staged)
-        r3.addWidget(b)
+        b.setText("Вставить картинку…")
         self.tbtn = QPushButton("🅰 Текст (клик по странице)")
         self.tbtn.setCheckable(True)
         self.tbtn.toggled.connect(self.set_text_mode)
@@ -765,6 +807,33 @@ class EditorTab(QWidget):
         r3.addWidget(self.rbtn)
         r3.addStretch()
         root.addLayout(r3)
+        self.image_bar = QWidget()
+        controls = QHBoxLayout(self.image_bar)
+        controls.setContentsMargins(0, 0, 0, 0)
+        self.iw, self.ih = QDoubleSpinBox(), QDoubleSpinBox()
+        for title, spin in (("Ширина", self.iw), ("Высота", self.ih)):
+            controls.addWidget(QLabel(title))
+            spin.setRange(0.1, 2000)
+            spin.setSuffix(" мм")
+            spin.setToolTip(title + " изображения до поворота, в миллиметрах")
+            spin.valueChanged.connect(self.resize_staged)
+            controls.addWidget(spin)
+        self.lock_ratio = QCheckBox("Пропорции")
+        self.lock_ratio.setChecked(True)
+        self.lock_ratio.setToolTip("Сохранять исходное соотношение ширины и высоты")
+        self.lock_ratio.toggled.connect(self.resize_staged)
+        controls.addWidget(self.lock_ratio)
+        self.angle = angle_field()
+        self.angle.valueChanged.connect(self.resize_staged)
+        controls.addWidget(QLabel("Угол"))
+        controls.addWidget(self.angle)
+        for text, slot in (("Применить", self.commit_image), ("Убрать", self.drop_staged)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            controls.addWidget(button)
+        controls.addStretch()
+        root.addWidget(self.image_bar)
+        self.image_bar.hide()
 
         self.thumbs = QListWidget()
         self.thumbs.setIconSize(QSize(86, 116))
@@ -773,10 +842,11 @@ class EditorTab(QWidget):
         self.thumbs.setVerticalScrollMode(QAbstractItemView.ScrollPerItem)
         self.thumbs.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.thumbs.setDragDropMode(QAbstractItemView.InternalMove)
-        self.thumbs.currentRowChanged.connect(lambda i: None if self._sync else self.show_page(i))
+        self.thumbs.currentRowChanged.connect(self._select_page)
         self.thumbs.model().rowsMoved.connect(self.apply_order)
         self.scene = QGraphicsScene(self)
         self.view = PageView(self.scene)
+        self.view.setBackgroundBrush(QColor("#858b94"))
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
         self.view.clicked.connect(self.canvas_click)
@@ -792,6 +862,43 @@ class EditorTab(QWidget):
         QShortcut(QKeySequence.Redo, self, self.do_redo)
         QShortcut(QKeySequence.Open, self, lambda: self.open_pdf())
 
+    def _select_page(self, row):
+        if self._sync:
+            return
+        if self.staged and row != self.staged_row:
+            if not self.commit_image():
+                self.thumbs.setCurrentRow(self.staged_row)
+                return
+        if not self.staged:
+            self.show_page(row)
+
+    def confirm_close(self):
+        if self.doc is None or (self._revision is self._saved and not self.staged):
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Несохранённые изменения")
+        box.setIcon(QMessageBox.Question)
+        box.setTextFormat(Qt.PlainText)
+        name = self.path.name if self.path else "документ"
+        box.setText(f"Сохранить изменения в «{name}»?")
+        if self.staged:
+            box.setInformativeText("При сохранении картинка будет вставлена в текущем положении.")
+        yes = box.addButton("Сохранить", QMessageBox.AcceptRole)
+        no = box.addButton("Не сохранять", QMessageBox.DestructiveRole)
+        cancel = box.addButton("Отмена", QMessageBox.RejectRole)
+        yes.setToolTip("Записать изменения и продолжить")
+        no.setToolTip("Закрыть документ и потерять несохранённые изменения")
+        cancel.setToolTip("Вернуться к редактированию")
+        box.setDefaultButton(yes)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is no:
+            return True
+        if box.clickedButton() is yes:
+            self.save()
+            return self.doc is not None and self._revision is self._saved and not self.staged
+        return False
+
     def open_pdf(self, path=None):
         if dialog_open():
             return
@@ -802,6 +909,9 @@ class EditorTab(QWidget):
                 if not f:
                     return
                 path = f
+        if not self.confirm_close():
+            return
+        with FileDialogGuard():
             remember_dir("open", path)
             try:
                 doc = fitz.open(str(path))
@@ -823,6 +933,7 @@ class EditorTab(QWidget):
             self.staged = None
             self.undo_stack = []
             self.redo_stack = []
+            self._revision = self._saved = object()
             self.doc, self.path = doc, Path(path)
             self._full_save = False
             self._protected = bool(doc.needs_pass)
@@ -928,22 +1039,27 @@ class EditorTab(QWidget):
     def push_undo(self):
         if self.doc:
             self._invalidate_pages()
-            row = self.thumbs.currentRow()
+            row = self.staged_row if self.staged else self.thumbs.currentRow()
             if 0 <= row < self.thumbs.count():
                 self.thumbs.item(row).setIcon(QIcon())
                 self._pending_thumbs[row] = None
                 self._schedule_thumbs()
             try:
-                self.undo_stack.append(self.doc.tobytes(deflate=True))
+                self.undo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
                 del self.undo_stack[:-8]
                 self.redo_stack.clear()
             except Exception:
                 pass
 
+            self._revision = object()
+
     def do_undo(self):
+        if self.staged:
+            self.drop_staged()
+            return
         if not self.undo_stack or self.doc is None:
             return
-        data = self.undo_stack[-1]
+        revision, data = self.undo_stack[-1]
         try:
             new_doc = fitz.open(stream=data, filetype="pdf")
         except Exception as e:
@@ -952,13 +1068,14 @@ class EditorTab(QWidget):
                                 f"Не удалось восстановить состояние: {e}")
             return
         try:
-            self.redo_stack.append(self.doc.tobytes(deflate=True))
+            self.redo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
             del self.redo_stack[:-8]
         except Exception:
             pass
         self.undo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
+        self._revision = revision
         try:
             old_doc.close()
         except Exception:
@@ -966,9 +1083,11 @@ class EditorTab(QWidget):
         self.refresh(self.thumbs.currentRow())
 
     def do_redo(self):
+        if self.staged:
+            return
         if not self.redo_stack or self.doc is None:
             return
-        data = self.redo_stack[-1]
+        revision, data = self.redo_stack[-1]
         try:
             new_doc = fitz.open(stream=data, filetype="pdf")
         except Exception as e:
@@ -977,13 +1096,14 @@ class EditorTab(QWidget):
                                 f"Не удалось применить: {e}")
             return
         try:
-            self.undo_stack.append(self.doc.tobytes(deflate=True))
+            self.undo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
             del self.undo_stack[:-8]
         except Exception:
             pass
         self.redo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
+        self._revision = revision
         try:
             old_doc.close()
         except Exception:
@@ -1002,7 +1122,7 @@ class EditorTab(QWidget):
         return rows or [r for r in (self.thumbs.currentRow(),) if 0 <= r < n]
 
     def rotate(self, delta):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         rows = self._rows()
         if not rows:
@@ -1014,7 +1134,7 @@ class EditorTab(QWidget):
         self.refresh(self.thumbs.currentRow())
 
     def del_page(self):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         rows = sorted(self._rows(), reverse=True)
         if not rows:
@@ -1058,7 +1178,7 @@ class EditorTab(QWidget):
         self.refresh(cur)
 
     def merge(self):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         with FileDialogGuard():
             fs, _ = QFileDialog.getOpenFileNames(
@@ -1153,53 +1273,89 @@ class EditorTab(QWidget):
             if not f:
                 return
             remember_dir("open", f)
-        self.drop_staged()
-        pm = QPixmap(f)
-        if pm.isNull():
-            self.info.setText("Не удалось загрузить изображение")
+        self.stage_image(f)
+
+    def stage_image(self, path):
+        try:
+            data = picture_bytes(path)
+            pm = QPixmap()
+            pm.loadFromData(data)
+        except Exception as exc:
+            QMessageBox.warning(self, "Картинка", str(exc))
             return
-        self.staged_file = f
+        if self.staged and not self.commit_image():
+            return
+        self.tbtn.setChecked(False)
+        self.rbtn.setChecked(False)
+        self.staged_row = self.thumbs.currentRow()
+        self.image_data = data
         self.staged_orig = pm
         self.staged = ImageItem(pm)
         self.scene.addItem(self.staged)
-        self.staged.setPos(40, 40)
-        self.iw.blockSignals(True)
-        self.iw.setValue(200)
-        self.iw.blockSignals(False)
-        self.resize_staged(200)
+        self.thumbs.setDragEnabled(False)
+        self.image_bar.show()
+        self.angle.setValue(0)
+        self.lock_ratio.setChecked(True)
+        page = self.doc[self.staged_row]
+        width = min(60, page.rect.width / MM * .6, page.rect.height / MM * .6 * pm.width()/pm.height())
+        self.iw.setValue(width)
+        self.resize_staged()
+        area = self.view.mapToScene(self.view.viewport().rect()).boundingRect().intersected(self.scene.sceneRect())
+        self.staged.setPos(area.center())
         self.view.setDragMode(QGraphicsView.NoDrag)
-        self.info.setText("Двигай картинку мышью, задай ширину, жми «Применить»")
+        self.info.setText("Перетащите картинку. При смене страницы она применится.")
 
-    def resize_staged(self, w_pt):
-        if self.staged and self.staged_orig:
-            self.staged.setPixmap(self.staged_orig.scaledToWidth(
-                max(1, int(w_pt * self.zoom)), Qt.SmoothTransformation))
+    def resize_staged(self, *_):
+        if not self.staged:
+            return
+        if self.lock_ratio.isChecked():
+            ratio = self.staged_orig.height() / self.staged_orig.width()
+            spin, value = ((self.iw, self.ih.value()/ratio) if self.sender() is self.ih
+                           else (self.ih, self.iw.value()*ratio))
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        center = self.staged.sceneBoundingRect().center()
+        w, h = (spin.value()*MM*self.zoom for spin in (self.iw, self.ih))
+        from PySide6.QtGui import QTransform
+        pm = self.staged_orig
+        self.staged.setOffset(-pm.width()/2, -pm.height()/2)
+        self.staged.setTransformationMode(Qt.SmoothTransformation)
+        self.staged.setTransform(QTransform().rotate(self.angle.value()).scale(
+            w/pm.width(), h/pm.height()))
+        self.staged.setPos(center)
 
     def drop_staged(self):
         if self.staged:
             self.scene.removeItem(self.staged)
-            self.staged = self.staged_orig = self.staged_file = None
+            self.staged = self.staged_orig = self.image_data = None
+            self.thumbs.setDragEnabled(True)
+            self.image_bar.hide()
+            self.info.setText("Картинка убрана")
         if not self.text_mode and not self.redact_mode:
             self.view.setDragMode(QGraphicsView.ScrollHandDrag)
 
     def commit_image(self):
-        if not (self.staged and self._need()):
-            return
-        row = self.thumbs.currentRow()
-        if not (0 <= row < len(self.doc)):
-            return
-        r = self.staged.sceneBoundingRect()
+        if not self.staged:
+            return True
+        row = self.staged_row
+        center = self.staged.sceneBoundingRect().center() / self.zoom
         page = self.doc[row]
-        rect = fitz.Rect(r.left() / self.zoom, r.top() / self.zoom,
-                         r.right() / self.zoom, r.bottom() / self.zoom)
-        if page.rotation:
-            rect *= page.derotation_matrix
-        self.push_undo()
-        page.insert_image(rect, rotate=page.rotation, filename=self.staged_file, keep_proportion=True, overlay=True)
+        try:
+            self.push_undo()
+            put_picture(page, self.image_data, center.x(), center.y(),
+                        self.iw.value()*MM, self.ih.value()*MM, self.angle.value())
+        except Exception as exc:
+            QMessageBox.warning(self, "Картинка", str(exc))
+            return False
         self.drop_staged()
         self.show_page(row)
+        return True
 
     def set_redact_mode(self, on):
+        if on and not self.commit_image():
+            self.rbtn.setChecked(False)
+            return
         self.redact_mode = on
         self.redact_anchor = None
         if on and self.tbtn.isChecked():
@@ -1237,6 +1393,9 @@ class EditorTab(QWidget):
         self.show_page(row)
 
     def set_text_mode(self, on):
+        if on and not self.commit_image():
+            self.tbtn.setChecked(False)
+            return
         self.text_mode = on
         if on and self.rbtn.isChecked():
             self.rbtn.setChecked(False)
@@ -1289,19 +1448,31 @@ class EditorTab(QWidget):
         zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
         if zoom == self.zoom:
             return
+        item = self.staged
+        if item:
+            center = item.pos() / self.zoom
+            self.scene.removeItem(item)
+            self.staged = None
         self.zoom = zoom
         self.show_page(self.thumbs.currentRow())
+        if item:
+            self.staged = item
+            self.scene.addItem(item)
+            item.setPos(center * zoom)
+            self.resize_staged()
+            self.view.setDragMode(QGraphicsView.NoDrag)
 
     def save(self):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         try:
-            if self.path and self._full_save and not self._protected:
+            if self.path and (self._full_save or not self.doc.name) and not self._protected:
                 self._write_pdf(self.path)
                 return
             if (self.path and not self._full_save and self.doc.name
                     and self.doc.can_save_incrementally()):
                 self.doc.saveIncr()
+                self._saved = self._revision
                 msg, box = str(self.path), QMessageBox.information
             else:
                 self.save_as()
@@ -1312,7 +1483,7 @@ class EditorTab(QWidget):
             box(self, "Сохранено" if box is QMessageBox.information else "Ошибка", msg)
 
     def save_as(self):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         with FileDialogGuard():
             f, _ = QFileDialog.getSaveFileName(
@@ -1394,6 +1565,7 @@ class EditorTab(QWidget):
                                          f"Но открыть не удалось: {e}")
                 return
         self.doc = new_doc
+        self._saved = self._revision
         self.path, self.undo_stack, self.redo_stack = target, [], []
         self._full_save = self._protected = False
         self.refresh(self.thumbs.currentRow())
@@ -1951,6 +2123,8 @@ class StampTab(QWidget):
     def __init__(self):
         super().__init__()
         self.files: list[Path] = []
+        self.positions = {}
+        self.fit_sheet = True
         self.stamp_path: str | None = None
         self.stamp_ratio: float = 1.0
         self.pos_cx: float = 0.80
@@ -1977,12 +2151,12 @@ class StampTab(QWidget):
             b.clicked.connect(s)
             top.addWidget(b)
         top.addStretch()
-        self.stamp_btn = QPushButton("🖼 Печать: не выбрана")
+        self.stamp_btn = QPushButton("Выбрать картинку…")
         self.stamp_btn.clicked.connect(self.pick_stamp)
         top.addWidget(self.stamp_btn)
         root.addLayout(top)
         pr = QHBoxLayout()
-        pr.addWidget(QLabel("Пресет:"))
+        pr.addWidget(QLabel("Шаблон:"))
         self.preset_combo = QComboBox()
         self.preset_combo.setMinimumWidth(220)
         self.preset_combo.currentTextChanged.connect(self.on_preset_selected)
@@ -1994,7 +2168,26 @@ class StampTab(QWidget):
         b.clicked.connect(self.delete_preset)
         pr.addWidget(b)
         pr.addStretch()
+        self.stamp_angle = angle_field()
+        self.stamp_angle.valueChanged.connect(self._update_ghost)
+        pr.addWidget(QLabel("Угол картинки"))
+        pr.addWidget(self.stamp_angle)
+        self.pages_choice = QComboBox()
+        self.pages_choice.addItems(["Все страницы", "Только первая", "Только последняя"])
+        self.pages_choice.setToolTip("Выберите страницы для вставки в каждом документе")
+        self.pages_choice.currentIndexChanged.connect(self._change_scope)
+        pr.addWidget(self.pages_choice)
         root.addLayout(pr)
+        opts = QHBoxLayout()
+        self.individual = QCheckBox("Отдельная позиция для этого PDF")
+        self.individual.setToolTip("Включите и передвиньте картинку только в выбранном файле. Снимите отметку для возврата к общей позиции.")
+        self.individual.toggled.connect(self._toggle_position)
+        self.individual.setEnabled(False)
+        opts.addWidget(self.individual)
+        tip = QLabel("Щёлкните на листе или перетащите картинку. X и Y отсчитываются от левого верхнего угла.")
+        tip.setWordWrap(True)
+        opts.addWidget(tip, 1)
+        root.addLayout(opts)
         sp = QSplitter()
         left = QWidget()
         ll = QVBoxLayout(left)
@@ -2039,9 +2232,11 @@ class StampTab(QWidget):
         rl.addLayout(pc)
         self.scene = QGraphicsScene(self)
         self.view = PageView(self.scene)
+        self.view.setBackgroundBrush(QColor("#858b94"))
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.NoDrag)
         self.view.clicked.connect(self.on_canvas_click)
+        self.view.dragged.connect(self.on_canvas_click)
         self.view.zoom_delta.connect(self.zoom_by)
         rl.addWidget(self.view, 1)
         nav = QHBoxLayout()
@@ -2063,6 +2258,9 @@ class StampTab(QWidget):
         r3 = QPushButton("↺ Сброс")
         r3.clicked.connect(self.reset_rotations)
         nav.addWidget(r3)
+        fit = QPushButton("Весь лист")
+        fit.clicked.connect(self.fit_page)
+        nav.addWidget(fit)
         nav.addStretch()
         rl.addLayout(nav)
         sp.addWidget(right)
@@ -2075,7 +2273,7 @@ class StampTab(QWidget):
         ob = QPushButton("Обзор…")
         ob.clicked.connect(self.pick_out)
         bot.addWidget(ob)
-        self.apply_btn = QPushButton("▶ Наложить на все")
+        self.apply_btn = QPushButton("Вставить во все PDF")
         self.apply_btn.clicked.connect(self.apply_all)
         bot.addWidget(self.apply_btn)
         self.stop_btn = QPushButton("⏹ Стоп")
@@ -2164,6 +2362,8 @@ class StampTab(QWidget):
             "cx": self.pos_cx, "cy": self.pos_cy,
             "w": self.pos_w, "h": self.pos_h,
             "stretch": self.stretch,
+            "angle": self.stamp_angle.value(),
+            "pages": self.pages_choice.currentIndex(),
         }
         self._write_presets(presets)
         self._refresh_presets_combo(select=name)
@@ -2198,19 +2398,22 @@ class StampTab(QWidget):
         self.stretch_cb.blockSignals(True)
         self.stretch_cb.setChecked(self.stretch)
         self.stretch_cb.blockSignals(False)
+        self.stamp_angle.setValue(float(p.get("angle", 0)))
+        self.pages_choice.setCurrentIndex(int(p.get("pages", 0)))
+        self._sync_position()
         sp = p.get("stamp_path")
         if sp and Path(sp).exists():
             pm = QPixmap(sp)
             if not pm.isNull():
                 self.stamp_path = sp
                 self.stamp_ratio = pm.height() / max(1, pm.width())
-                self.stamp_btn.setText(f"🖼 Печать: {Path(sp).name}")
+                self.stamp_btn.setText(f"Картинка: {Path(sp).name[:25]}")
             else:
                 self.stamp_path = None
-                self.stamp_btn.setText("🖼 Печать: не выбрана")
+                self.stamp_btn.setText("Выбрать картинку…")
         else:
             self.stamp_path = None
-            self.stamp_btn.setText("🖼 Печать: не выбрана")
+            self.stamp_btn.setText("Выбрать картинку…")
         self._update_ghost()
 
     def _reload_list(self):
@@ -2229,11 +2432,14 @@ class StampTab(QWidget):
             self.cur_path = None
             self.scene.clear()
             self.page_lbl.setText("— / —")
+        paths = set(self.files)
+        self.positions = {p: xy for p, xy in self.positions.items() if p in paths}
+        self._sync_position()
         self._apply_filter(self.filter_edit.text())
 
     def add_files(self):
         fs, _ = QFileDialog.getOpenFileNames(
-            self, "PDF для печати", last_dir("open"), "PDF (*.pdf)")
+            self, "PDF для картинки", last_dir("open"), "PDF (*.pdf)")
         if fs:
             remember_dir("open", fs[0])
             self.files = sorted(set(self.files) | {Path(f) for f in fs})
@@ -2254,6 +2460,7 @@ class StampTab(QWidget):
 
     def clear(self):
         self.files = []
+        self.positions.clear()
         self.rotations.clear()
         self._orig_rot_cache.clear()
         self._reload_list()
@@ -2288,7 +2495,9 @@ class StampTab(QWidget):
                     self.file_list.setCurrentRow(-1)
                     QMessageBox.warning(self, "Пароль", f"Не подошёл: {path.name}")
                     return
-            self.doc, self.cur_path, self.cur_page = doc, path, 0
+            start = len(doc)-1 if self.pages_choice.currentIndex() == 2 else 0
+            self.doc, self.cur_path, self.cur_page = doc, path, start
+            self._sync_position()
             if path not in self._orig_rot_cache:
                 self._orig_rot_cache[path] = [doc[i].rotation for i in range(len(doc))]
             self.render_page()
@@ -2297,13 +2506,53 @@ class StampTab(QWidget):
             self.doc = None
             self.cur_path = None
 
+    def _center(self):
+        return self.positions.get(self.cur_path, (self.pos_cx, self.pos_cy))
+
+    def _sync_position(self):
+        self.individual.blockSignals(True)
+        self.individual.setChecked(self.cur_path in self.positions)
+        self.individual.setEnabled(self.doc is not None)
+        self.individual.blockSignals(False)
+        for spin, value in zip((self.sx, self.sy), self._center()):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def _toggle_position(self, on):
+        if self.cur_path is not None:
+            if on:
+                self.positions[self.cur_path] = self._center()
+            else:
+                self.positions.pop(self.cur_path, None)
+            self._sync_position()
+            self._update_ghost()
+
+    def _set_center(self, x, y):
+        if self.cur_path in self.positions:
+            self.positions[self.cur_path] = x, y
+        else:
+            self.pos_cx, self.pos_cy = x, y
+
     def _stamp_rect_pt(self, page: fitz.Page) -> fitz.Rect:
         pw, ph = page.rect.width, page.rect.height
         w_pt = pw * self.pos_w
         h_pt = ph * self.pos_h if self.stretch else w_pt * self.stamp_ratio
-        x0 = self.pos_cx * pw - w_pt / 2
-        y0 = self.pos_cy * ph - h_pt / 2
+        x, y = self._center()
+        x0 = x * pw - w_pt / 2
+        y0 = y * ph - h_pt / 2
         return fitz.Rect(x0, y0, x0 + w_pt, y0 + h_pt)
+
+    def _change_scope(self, index):
+        if self.doc is not None and index:
+            self.cur_page = 0 if index == 1 else len(self.doc)-1
+            self.render_page()
+        else:
+            self._update_ghost()
+
+    def fit_page(self):
+        self.fit_sheet = True
+        self.render_page()
 
     def render_page(self):
         self.scene.clear()
@@ -2312,6 +2561,10 @@ class StampTab(QWidget):
             return
         page = self.doc[self.cur_page]
         self._apply_rotation_to_page(page)
+        if self.fit_sheet:
+            viewport = self.view.viewport()
+            self.zoom = min(2.0, max(0.01, min((viewport.width()-6)/max(1, page.rect.width),
+                                             (viewport.height()-6)/max(1, page.rect.height))))
         pm = qpixmap(page, self.zoom)
         self.scene.addPixmap(pm).setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
         self.scene.setSceneRect(0, 0, pm.width(), pm.height())
@@ -2331,21 +2584,23 @@ class StampTab(QWidget):
             page.set_rotation(desired)
 
     def _draw_stamp_ghost(self, page: fitz.Page):
+        mode = self.pages_choice.currentIndex()
+        if (mode == 1 and self.cur_page != 0) or (mode == 2 and self.cur_page != len(self.doc)-1):
+            return
         pm = QPixmap(self.stamp_path)
         if pm.isNull():
             return
         r = self._stamp_rect_pt(page)
         x0, y0 = r.x0 * self.zoom, r.y0 * self.zoom
         w_px, h_px = r.width * self.zoom, r.height * self.zoom
-        if self.stretch:
-            scaled = pm.scaled(int(w_px), int(h_px),
-                               Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        else:
-            scaled = pm.scaled(int(w_px), int(h_px),
-                               Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        item = QGraphicsPixmapItem(scaled)
-        item.setPos(x0, y0)
-        item.setOpacity(0.65)
+        from PySide6.QtGui import QTransform
+        item = QGraphicsPixmapItem(pm)
+        item.setOffset(-pm.width()/2, -pm.height()/2)
+        item.setTransform(QTransform().rotate(self.stamp_angle.value()).scale(
+            w_px/pm.width(), h_px/pm.height()))
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setPos(x0 + w_px/2, y0 + h_px/2)
+        item.setOpacity(0.85)
         item.setZValue(10)
         self.scene.addItem(item)
 
@@ -2364,16 +2619,18 @@ class StampTab(QWidget):
             return
         page = self.doc[self.cur_page]
         pw, ph = page.rect.width, page.rect.height
+        if not self.scene.sceneRect().contains(pt):
+            return
         cx = max(0.0, min(1.0, pt.x() / (pw * self.zoom)))
         cy = max(0.0, min(1.0, pt.y() / (ph * self.zoom)))
-        self.pos_cx, self.pos_cy = cx, cy
+        self._set_center(cx, cy)
         self.sx.blockSignals(True); self.sx.setValue(cx); self.sx.blockSignals(False)
         self.sy.blockSignals(True); self.sy.setValue(cy); self.sy.blockSignals(False)
         self._update_ghost()
 
     def on_spin_changed(self):
-        self.pos_cx = self.sx.value()
-        self.pos_cy = self.sy.value()
+        if self.sender() in (self.sx, self.sy):
+            self._set_center(self.sx.value(), self.sy.value())
         self.pos_w = self.sw.value()
         self.pos_h = self.sh.value()
         self._update_ghost()
@@ -2407,12 +2664,13 @@ class StampTab(QWidget):
         zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
         if zoom == self.zoom:
             return
+        self.fit_sheet = False
         self.zoom = zoom
         self.render_page()
 
     def pick_stamp(self):
         f, _ = QFileDialog.getOpenFileName(
-            self, "Печать (PNG/JPG)", last_dir("stamp"),
+            self, "Картинка для всех PDF", last_dir("stamp"),
             "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)")
         if not f:
             return
@@ -2422,7 +2680,8 @@ class StampTab(QWidget):
             return QMessageBox.warning(self, "Печать", "Не удалось загрузить изображение.")
         self.stamp_path = f
         self.stamp_ratio = pm.height() / max(1, pm.width())
-        self.stamp_btn.setText(f"🖼 Печать: {Path(f).name}")
+        self.stamp_btn.setText(f"Картинка: {Path(f).name[:25]}")
+        self.stamp_btn.setToolTip("Выбрать другое изображение. Сейчас " + Path(f).name)
         self._update_ghost()
 
     def pick_out(self):
@@ -2448,7 +2707,7 @@ class StampTab(QWidget):
         if not self.files:
             return QMessageBox.information(self, "Пусто", "Добавь PDF-файлы.")
         if not self.stamp_path:
-            return QMessageBox.information(self, "Нет печати", "Выбери изображение печати.")
+            return QMessageBox.information(self, "Нет картинки", "Выберите изображение для вставки.")
         if not Path(self.stamp_path).exists():
             return QMessageBox.warning(self, "Печать",
                                        f"Файл не найден: {self.stamp_path}")
@@ -2471,7 +2730,14 @@ class StampTab(QWidget):
                 f"Продолжить?") != QMessageBox.Yes:
             return
         files = list(self.files)
-        stamp_path = self.stamp_path
+        try:
+            stamp_data = picture_bytes(self.stamp_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Картинка", str(exc))
+            return
+        positions = self.positions.copy()
+        angle = self.stamp_angle.value()
+        mode = self.pages_choice.currentIndex()
         stamp_ratio = self.stamp_ratio
         stretch = self.stretch
         pos = (self.pos_cx, self.pos_cy, self.pos_w, self.pos_h)
@@ -2520,16 +2786,13 @@ class StampTab(QWidget):
                             final_rot = (orig[pi] + deltas.get(pi, 0)) % 360
                             if page.rotation != final_rot:
                                 page.set_rotation(final_rot)
+                            if (mode == 1 and pi != 0) or (mode == 2 and pi != len(doc)-1):
+                                continue
                             pw, ph = page.rect.width, page.rect.height
                             w_pt = pw * pos[2]
                             h_pt = ph * pos[3] if stretch else w_pt * stamp_ratio
-                            x0 = pos[0] * pw - w_pt / 2
-                            y0 = pos[1] * ph - h_pt / 2
-                            rect = fitz.Rect(x0, y0, x0 + w_pt, y0 + h_pt)
-                            if page.rotation:
-                                rect *= page.derotation_matrix
-                            page.insert_image(rect, rotate=page.rotation, filename=stamp_path,
-                                              overlay=True, keep_proportion=not stretch)
+                            cx, cy = positions.get(f, pos[:2])
+                            put_picture(page, stamp_data, cx * pw, cy * ph, w_pt, h_pt, angle)
                         target = out / f.name
                         _save_as(doc, target, garbage=3, deflate=True)
                         ok += 1
@@ -2573,11 +2836,11 @@ class StampTab(QWidget):
             return
         if ok:
             QMessageBox.information(
-                self, "Пакетная печать",
+                self, "Картинка в несколько PDF",
                 f"Обработано: {self._apply_ok} из {self._apply_total}\n"
                 f"Результат в: {self._apply_dir}")
         else:
-            QMessageBox.critical(self, "Пакетная печать", msg)
+            QMessageBox.critical(self, "Картинка в несколько PDF", msg)
 
 
 class BatchTab(QWidget):
@@ -3224,7 +3487,7 @@ class BatchTab(QWidget):
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MiniAcro — PDF-комбайн")
+        self.setWindowTitle("MiniAcro — редактор PDF")
         available = self.screen().availableGeometry().size()
         self.resize(QSize(1300, 860).boundedTo(available - QSize(24, 60)))
         self.setAcceptDrops(True)
@@ -3237,10 +3500,57 @@ class Main(QMainWindow):
         tabs.addTab(self.editor, "📄 Редактор PDF")
         tabs.addTab(self.rename, "🏷 Пакетное переименование")
         tabs.addTab(self.convert, "🔄 Конвертация PDF ⇄ Word")
-        tabs.addTab(self.stamp, "🖋 Пакетная печать")
+        tabs.addTab(self.stamp, "Картинка в несколько PDF")
         tabs.addTab(self.batch, "🧰 Пакетные операции")
         self.setCentralWidget(tabs)
         self.tabs = tabs
+        for index, description in enumerate((
+                "Редактирование одного PDF", "Изменение имён файлов по шаблону",
+                "Преобразование PDF в Word и обратно",
+                "Одна картинка на выбранных страницах нескольких документов",
+                "Объединение, нумерация, сжатие, водяные знаки и другие операции")):
+            tabs.setTabToolTip(index, description)
+        tips = {
+            "⟲": "Повернуть выбранные страницы на 90° влево",
+            "⟳": "Повернуть выбранные страницы на 90° вправо",
+            "−": "Уменьшить масштаб PDF • Ctrl + колесо мыши",
+            "+": "Увеличить масштаб PDF • Ctrl + колесо мыши",
+            "Весь лист": "Показать страницу целиком. Ctrl + колесо мыши меняет масштаб",
+            "←": "Предыдущая страница для просмотра",
+            "→": "Следующая страница для просмотра",
+            "🗑": "Удалить выбранный набор настроек",
+            "⟲ −90°": "Повернуть страницу влево только для выбранного файла",
+            "⟳ +90°": "Повернуть страницу вправо только для выбранного файла",
+            "↺ Сброс": "Отменить повороты страниц выбранного файла",
+            "Вставить картинку…": "Выберите файл, перетащите картинку на лист и настройте размер и угол",
+            "Применить": "Закрепить картинку на странице. До сохранения можно отменить через Ctrl+Z",
+            "Убрать": "Убрать текущую картинку без вставки в PDF",
+            "Выбрать картинку…": "Выбрать одно изображение для всех PDF из списка",
+            "Вставить во все PDF": "Записать PDF с картинкой в выбранную папку результата",
+            "💾 Сохранить как…": "Сохранить настройки расположения картинки под новым именем",
+            "💾 Сохранить": "Сохранить изменения PDF • Ctrl+S",
+            "Сохранить как…": "Сохранить PDF под другим именем или в другой папке",
+            "📂 Открыть": "Выбрать PDF для редактирования • Ctrl+O",
+            "↶ Отменить": "Отменить последнее действие • Ctrl+Z",
+            "↷ Повторить": "Вернуть отменённое действие • Ctrl+Y",
+            "➕ Объединить": "Добавить страницы других PDF в конец документа",
+            "✂ Разрезать": "Разделить PDF на файлы по диапазонам страниц",
+            "Извлечь страницы": "Сохранить выбранные страницы в отдельный PDF",
+            "🧹 Замазать (2 клика)": "Удалить содержимое области. Щёлкните по двум противоположным углам",
+            "🅰 Текст (клик по странице)": "Нажмите кнопку, затем выберите место надписи на странице",
+            "➕ Файлы": "Добавить один или несколько файлов в список",
+            "📁 Папку": "Добавить подходящие файлы из папки и её подпапок",
+            "Очистить": "Очистить список. Файлы на диске останутся",
+            "Обзор…": "Выбрать папку для результата",
+            "▶ ЗАПУСТИТЬ": "Запустить выбранную операцию для всего списка • F5",
+            "⏹ Стоп": "Остановить обработку после текущего файла или группы",
+        }
+        for button in self.findChildren(QPushButton):
+            button.setToolTip(tips.get(button.text(), button.text().strip("…")))
+        for spin, hint in zip((self.stamp.sx, self.stamp.sy, self.stamp.sw, self.stamp.sh),
+                              ("Центр по горизонтали", "Центр по вертикали", "Ширина", "Высота")):
+            spin.setToolTip(hint + " в долях листа. Например, 0,50 означает половину.")
+        self.stamp.stretch_cb.setToolTip("Задавать высоту независимо от ширины")
         self.dark_cb = QCheckBox("🌙 Тёмная тема")
         self.dark_cb.setChecked(SETTINGS.value("ui/dark", False, type=bool))
         self.dark_cb.toggled.connect(self.toggle_theme)
@@ -3363,6 +3673,13 @@ class Main(QMainWindow):
                 for worker in running:
                     worker.requestInterruption()
                 self._wait_for_workers()
+            return
+        if getattr(self, "_closing", False):
+            self._closing = False
+            self.centralWidget().setEnabled(True)
+            self._job_finished()
+        if not self.editor.confirm_close():
+            e.ignore()
             return
         super().closeEvent(e)
 

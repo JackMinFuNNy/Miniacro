@@ -242,7 +242,7 @@ def stamp(app, win, path, root, capture):
     times = []
     view = s.view.viewport()
     for i in range(40):
-        pos = view.rect().center() + QPoint(i * 17 % 200 - 100, i * 23 % 140 - 70)
+        pos = view.rect().center() + QPoint(i * 17 % 100 - 50, i * 23 % 80 - 40)
         pt = s.view.mapToScene(pos)
         times.append(meter.measure(lambda pos=pos: QTest.mouseClick(view, Qt.LeftButton, pos=pos)))
         app.processEvents()
@@ -353,6 +353,63 @@ def edits(app, win, path, root):
     return {"redact": True, "undo": True, "redo": True, "save": True}
 
 
+def image_checks(app, win, root):
+    """Check arbitrary rotation, positioning exceptions and the last-page option."""
+    logo = root / "demo.png"
+    files = [root / f"picture-{i}.pdf" for i in range(3)]
+    with fitz.open() as pdf:
+        pdf.new_page(width=400, height=600)
+        pdf.new_page(width=600, height=400).set_rotation(90)
+        for path in files:
+            path.write_bytes(pdf.tobytes())
+
+    def check_colors(page, x, y):
+        pix = page.get_pixmap()
+        for direction in (-1, 1):
+            red, _, blue = pix.pixel(x + direction * 22, y + direction * 13)
+            assert blue > red if direction < 0 else red > blue
+
+    e = win.editor
+    e.open_pdf(str(files[0]))
+    e.stage_image(logo)
+    e.iw.setValue(35.28)
+    assert abs(e.ih.value() - 17.64) < 0.02
+    e.angle.setValue(30)
+    e.staged.setPos(150 * e.zoom, 160 * e.zoom)
+    e.zoom_by(1)
+    assert e.staged and e.commit_image()
+    check_colors(e.doc[0], 150, 160)
+    assert e._revision is not e._saved
+    e.do_undo()
+    assert e._revision is e._saved and not e.doc[0].get_images()
+    s = win.stamp
+    win.tabs.setCurrentWidget(s)
+    app.processEvents()
+    s.add_paths(files[1:])
+    s.stamp_angle.setValue(30)
+    s.pages_choice.setCurrentIndex(2)
+    s.sw.setValue(0.25)
+    s.sx.setValue(0.4)
+    s.sy.setValue(0.6)
+    s.file_list.setCurrentRow(1)
+    s.individual.setChecked(True)
+    s.sx.setValue(0.7)
+    s.sy.setValue(0.3)
+    out = root / "pictures"
+    s.out_edit.setText(str(out))
+    s.apply_all()
+    assert s.worker and s.worker.wait(30000)
+    app.processEvents()
+    for path, center in zip(files[1:], [(160, 360), (280, 180)]):
+        with fitz.open(str(out / path.name)) as pdf:
+            assert not pdf[0].get_images()
+            check_colors(pdf[1], *center)
+        with fitz.open(str(path)) as original:
+            assert not original[1].get_images()
+    s.clear()
+    return {"angle": True, "different_positions": True, "last_page": True}
+
+
 def check(root, fixtures, capture, timings_only):
     m.SETTINGS = QSettings(str(root / "prefs.ini"), QSettings.IniFormat)
     m.PRESETS_FILE = root / "presets.json"
@@ -379,6 +436,7 @@ def check(root, fixtures, capture, timings_only):
         record("batch", batch(app, win, vector, root))
         if not timings_only:
             record("edits", edits(app, win, vector, root))
+            record("pictures", image_checks(app, win, root))
     finally:
         win.close()
         if win.editor.doc is not None:

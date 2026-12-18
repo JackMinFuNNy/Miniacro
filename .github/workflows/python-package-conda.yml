@@ -1,34 +1,98 @@
-name: Python Package using Conda
+name: MiniAcro Desktop
+on:
+  push:
+    branches: [main]
+    paths:
+      - Miniacro.py
+      - requirements.txt
+      - build_desktop.py
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish tested archives on GitHub Releases
+        type: boolean
+        default: false
 
-on: [push]
+permissions:
+  contents: read
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
+  package:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
-      max-parallel: 5
-
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, target: Windows-x64}
+          - {os: ubuntu-22.04, target: Linux-x64}
+          - {os: macos-15, target: macOS-Apple-Silicon}
+          - {os: macos-15-intel, target: macOS-Intel}
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python 3.10
-      uses: actions/setup-python@v3
-      with:
-        python-version: '3.10'
-    - name: Add conda to system path
-      run: |
-        # $CONDA is an environment variable pointing to the root of the miniconda directory
-        echo $CONDA/bin >> $GITHUB_PATH
-    - name: Install dependencies
-      run: |
-        conda env update --file environment.yml --name base
-    - name: Lint with flake8
-      run: |
-        conda install flake8
-        # stop the build if there are Python syntax errors or undefined names
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
-    - name: Test with pytest
-      run: |
-        conda install pytest
-        pytest
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install Linux display libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Self-test
+        run: python Miniacro.py --selftest
+      - name: Build, unpack and launch on the native desktop
+        run: python build_desktop.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiniAcro-${{ matrix.target }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish verified downloads
+    needs: package
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
+       (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[release] ')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: MiniAcro-*
+          path: release
+          merge-multiple: true
+      - name: Publish four downloads from this commit
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          for pkg in Windows-x64.zip Linux-x64.tar.gz macOS-Apple-Silicon.zip macOS-Intel.zip; do
+            test -s "MiniAcro-$pkg"
+          done
+          sha256sum MiniAcro-* > SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          Выберите архив для своей системы и распакуйте его целиком. Python и библиотеки уже внутри.
+          * Windows — откройте MiniAcro.exe в распакованной папке.
+          * Linux — запустите MiniAcro в папке MiniAcro. Сборка для x86-64 с графическим окружением.
+          * macOS — выберите Apple Silicon для Mac с чипом M или Intel для Mac с процессором Intel. Перенесите MiniAcro.app в «Программы».
+
+          Сборки без сертификата издателя и нотариального заверения Apple. Система может предупредить при первом запуске.
+          Для DOCX → PDF нужен установленный LibreOffice или Microsoft Word (Windows, macOS).
+          NOTES
+          gh release create "desktop-$GITHUB_RUN_NUMBER" --target "$GITHUB_SHA" --latest --title "MiniAcro Desktop · $GITHUB_RUN_NUMBER" --notes-file notes.md MiniAcro-* SHA256SUMS.txt

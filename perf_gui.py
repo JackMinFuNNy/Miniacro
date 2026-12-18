@@ -225,7 +225,8 @@ def reader(app, win, path, capture):
 
 def stamp(app, win, path, root, capture):
     s = win.stamp
-    win.tabs.setCurrentWidget(s)
+    win.tabs.setCurrentWidget(win.tools)
+    win.operation.setCurrentIndex(3)
     picture = root / "demo.png"
     test = QImage(240, 120, QImage.Format_ARGB32)
     test.fill(QColor("transparent"))
@@ -264,7 +265,7 @@ def stamp(app, win, path, root, capture):
 
 def batch(app, win, path, root):
     b = win.batch
-    win.tabs.setCurrentWidget(b)
+    win.tabs.setCurrentWidget(win.tools)
     folder = root / "input"
     folder.mkdir()
     with fitz.open(str(path)) as full, fitz.open() as one:
@@ -294,7 +295,7 @@ def batch(app, win, path, root):
     elapsed = ms(start)
     assert timer.isActive() and b.worker.wait(1000)
     timer.stop()
-    assert b.run.isEnabled() and all(win.tabs.isTabEnabled(i) for i in range(5))
+    assert b.run.isEnabled() and all(win.tabs.isTabEnabled(i) for i in range(win.tabs.count()))
     QTest.qWait(120)
     gaps = pulse.finish()
     assert len(list(out.glob("*.pdf"))) == len(inputs)
@@ -329,16 +330,14 @@ def edits(app, win, path, root):
     before = thumbnail()
     e.zoom_by(1)
     e.zoom_by(-1)
-    e.rbtn.setChecked(True)
-    for x, y in ((35, 35), (560, 94)):
-        e.canvas_click(m.QPointF(x * e.zoom, y * e.zoom))
+    e.rotate(90)
     for label, action, original in (
-        ("redact", lambda: None, False),
+        ("rotate", lambda: None, False),
         ("undo", e.do_undo, True),
         ("redo", e.do_redo, False),
     ):
         action()
-        assert ("TEST REPORT" in e.doc[0].get_text()) == original, label
+        assert (e.doc[0].rotation == 0) == original, label
         assert (thumbnail() == before) == original, label
         for direction in (1, -1):
             e.zoom_by(direction)
@@ -348,9 +347,9 @@ def edits(app, win, path, root):
         verify_pdf_image(e, e.doc[0], e.zoom)
     e.save()
     with fitz.open(str(test_path)) as pdf:
-        assert "TEST REPORT" not in pdf[0].get_text()
+        assert pdf[0].rotation == 90
         assert "TEST REPORT" in pdf[1].get_text()
-    return {"redact": True, "undo": True, "redo": True, "save": True}
+    return {"rotate": True, "undo": True, "redo": True, "save": True}
 
 
 def image_checks(app, win, root):
@@ -383,7 +382,8 @@ def image_checks(app, win, root):
     e.do_undo()
     assert e._revision is e._saved and not e.doc[0].get_images()
     s = win.stamp
-    win.tabs.setCurrentWidget(s)
+    win.tabs.setCurrentWidget(win.tools)
+    win.operation.setCurrentIndex(3)
     app.processEvents()
     s.add_paths(files[1:])
     s.stamp_angle.setValue(30)

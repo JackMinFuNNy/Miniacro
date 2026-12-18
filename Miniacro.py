@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.18-desktop.3
-Вкладки: редактор PDF, пакетное переименование, конвертация PDF ⇄ Word,
-пакетная печать, пакетные операции.
+VERSION: 2026.12.19-desktop.1
+Вкладки: редактор PDF, пакетные операции, конвертация.
 Зависимости:
     pip install PySide6 PyMuPDF
     # опционально: pip install pdf2docx docx2pdf Pillow
@@ -36,6 +35,9 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+from PySide6.QtWidgets import QFontComboBox
+from PySide6.QtCore import QBuffer, QIODevice, QSizeF, QMarginsF
+from PySide6.QtGui import QTransform, QPen, QFont, QFontMetricsF, QPdfWriter, QPageSize
 import pymupdf as fitz
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF, QSettings, QStandardPaths
 from PySide6.QtGui import (QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence,
@@ -641,7 +643,7 @@ def angle_field():
     return spin
 
 
-def put_picture(page, data, cx, cy, width, height, angle):
+def put_picture(page, data, cx, cy, width, height, angle, vector=False):
     """Visible page coordinates in points. Rotate the PDF placement without resampling."""
     rotation = page.rotation
     center = fitz.Point(cx, cy) * page.derotation_matrix
@@ -650,12 +652,13 @@ def put_picture(page, data, cx, cy, width, height, angle):
     rect = bounds + (center.x, center.y, center.x, center.y)
     if not rect.intersects(page.rect * page.derotation_matrix):
         raise ValueError("Картинка за пределами листа. Передвиньте её на страницу.")
-    if not turn % 90:
+    if not vector and not turn % 90:
         page.insert_image(rect, rotate=int(turn), stream=data, keep_proportion=False, overlay=True)
         return
-    with fitz.open() as layer:
-        sheet = layer.new_page(width=width, height=height)
-        sheet.insert_image(sheet.rect, stream=data, keep_proportion=False)
+    with (fitz.open(stream=data, filetype="pdf") if vector else fitz.open()) as layer:
+        if not vector:
+            sheet = layer.new_page(width=width, height=height)
+            sheet.insert_image(sheet.rect, stream=data, keep_proportion=False)
         if rotation:
             page.set_rotation(0)
         try:
@@ -663,6 +666,74 @@ def put_picture(page, data, cx, cy, width, height, angle):
         finally:
             if rotation:
                 page.set_rotation(rotation)
+
+
+def lettering(style):
+    """Use one vector layout for both the preview and the saved PDF."""
+    text, family, size, color = style
+    if not 4 <= size <= 200 or len(text) > 20000 or not text.strip():
+        raise ValueError("Проверьте размер и длину надписи")
+    font = QFont(family)
+    font.setPixelSize(size * 4)
+    metrics = QFontMetricsF(font)
+    lines = text.splitlines()
+    width = max(metrics.horizontalAdvance(line) for line in lines) + size * 4
+    height = metrics.lineSpacing() * len(lines) + size * 2
+    if max(width, height) > 22000 or width * height > 80000000:
+        raise ValueError("Разбейте длинную надпись на несколько частей")
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    writer = QPdfWriter(buf)
+    writer.setResolution(288)
+    writer.setPageSize(QPageSize(QSizeF(math.ceil(width/4), math.ceil(height/4)),
+                                 QPageSize.Point, "", QPageSize.ExactMatch))
+    writer.setPageMargins(QMarginsF())
+    painter = QPainter(writer)
+    painter.setFont(font)
+    painter.setPen(QColor(color))
+    for n, line in enumerate(lines):
+        painter.drawText(QPointF(size*2, size + metrics.ascent() + n*metrics.lineSpacing()), line)
+    painter.end()
+    del writer
+    return bytes(buf.data())
+
+
+def remember_layer(page, x, y, w, h, angle, style, data, src=None):
+    doc = page.parent
+    ref = page.get_contents()[-1]
+    pt = fitz.Point(x,y)*page.derotation_matrix
+    record = [pt.x, pt.y, w, h, angle-page.rotation, style]
+    doc.xref_set_key(ref, "MiniAcroV1", fitz.get_pdf_str(json.dumps(record)))
+    if not style:
+        if src is None:
+            src = doc.get_new_xref()
+            doc.update_object(src, "<<>>")
+            doc.update_stream(src, data)
+        doc.xref_set_key(ref, "MiniAcroSource", f"{src} 0 R")
+    return src
+
+
+def object_records(page):
+    for ref in reversed(page.get_contents()):
+        try:
+            kind, value = page.parent.xref_get_key(ref, "MiniAcroV1")
+            if kind != "string":
+                continue
+            x, y, w, h, angle, style = json.loads(value)
+            if not all(math.isfinite(v) for v in (x,y,w,h,angle)) or not (0<w<=5700 and 0<h<=5700):
+                continue
+            pt = fitz.Point(x, y) * page.rotation_matrix
+            yield ref, QPointF(pt.x, pt.y), w, h, (angle + page.rotation + 180)%360-180, style
+        except (ValueError, TypeError, RuntimeError):
+            continue
+
+
+def detach(page, ref):
+    refs = page.get_contents()
+    if ref not in refs:
+        raise ValueError("Объект больше не найден")
+    page.parent.xref_set_key(page.xref, "Contents",
+        "[" + " ".join(f"{r} 0 R" for r in refs if r != ref) + "]")
 
 
 class ImageItem(QGraphicsPixmapItem):
@@ -676,15 +747,93 @@ class PageView(QGraphicsView):
     clicked = Signal(QPointF)
     zoom_delta = Signal(int)
     dragged = Signal(QPointF)
+    gesture = None
+    owner = None
+
+    def handles(self):
+        item = next((i for i in self.scene().items() if i.zValue()==10), None)
+        if item is None:
+            return []
+        r = item.boundingRect()
+        pts = [item.mapToScene(p) for p in (r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft())]
+        mid = (pts[0]+pts[1])/2
+        v = mid-item.pos()
+        turn = mid + v * (26/max(.01, math.hypot(v.x(),v.y())))
+        if not self.sceneRect().contains(turn):
+            turn = (pts[2]+pts[3])/2 - (turn-mid)
+        return pts + [turn, item.pos()]
+
+    def drawForeground(self, painter, rect):
+        pts = self.handles()
+        if not pts:
+            return
+        painter.save()
+        painter.setPen(QPen(QColor("#1665cc"), 1.6))
+        painter.setBrush(QColor("white"))
+        for i in range(4):
+            painter.drawLine(pts[i], pts[(i+1)%4])
+        for pt in pts[:4]:
+            painter.drawEllipse(pt, 5, 5)
+        painter.setBrush(QColor("#16a078"))
+        painter.drawEllipse(pts[4], 7, 7)
+        painter.restore()
+
+    def mouseReleaseEvent(self, e):
+        if self.gesture:
+            self.gesture = None
+            self.viewport().update()
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if isinstance(self.owner, EditorTab) and not self.owner.staged:
+            self.owner.select_object(self.mapToScene(e.position().toPoint()))
+        if isinstance(self.owner, EditorTab) and self.owner.staged and self.owner.style:
+            self.owner.edit_text()
+            return
+        super().mouseDoubleClickEvent(e)
 
     def mouseMoveEvent(self, e):
+        if self.gesture:
+            index, center, start, angle, width, height = self.gesture
+            v = self.mapToScene(e.position().toPoint()) - center
+            if index == 4:
+                delta = math.degrees(math.atan2(v.y(),v.x())-math.atan2(start.y(),start.x()))
+                self.turn.setValue((angle+delta+180)%360-180)
+            else:
+                inv = QTransform().rotate(-angle)
+                a, b = inv.map(start), inv.map(v)
+                anchored = isinstance(self.owner, EditorTab)
+                if anchored:
+                    b = (a+b)/2
+                if self.free_size():
+                    self.width_spin.setValue(width * max(.01,b.x()/a.x()))
+                    self.height_spin.setValue(height * max(.01,b.y()/a.y()))
+                else:
+                    scale = QPointF.dotProduct(a,b)/max(.001,QPointF.dotProduct(a,a))
+                    self.width_spin.setValue(width * max(.01, scale))
+                if anchored and self.owner.staged:
+                    opposite = self.handles()[(index+2)%4]
+                    self.owner.staged.setPos(self.owner.staged.pos() + (center-start) - opposite)
+            self.viewport().update()
+            return
         if e.buttons() & Qt.LeftButton:
             self.dragged.emit(self.mapToScene(e.position().toPoint()))
         super().mouseMoveEvent(e)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self.clicked.emit(self.mapToScene(e.position().toPoint()))
+            pos = self.mapToScene(e.position().toPoint())
+            pts = self.handles()
+            for i, p in enumerate(pts[:5]):
+                if (pos-p).manhattanLength() <= 13:
+                    self.gesture = (i, pts[5], p-pts[5], self.turn.value(),
+                                    self.width_spin.value(), self.height_spin.value())
+                    return
+            if isinstance(self.owner, EditorTab) and not self.owner.text_mode:
+                if self.owner.select_object(pos):
+                    return
+            self.clicked.emit(pos)
         super().mousePressEvent(e)
 
     def wheelEvent(self, e):
@@ -714,6 +863,8 @@ class TextDialog(QDialog):
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay.addRow("Текст:", self.txt)
+        self.family = QFontComboBox()
+        lay.addRow("Шрифт:", self.family)
         lay.addRow("Кегль:", self.size)
         lay.addRow("Цвет:", self.cbtn)
         lay.addRow(bb)
@@ -756,8 +907,7 @@ class EditorTab(QWidget):
         self.image_data = None
         self.staged_orig: QPixmap | None = None
         self.text_mode = False
-        self.redact_mode = False
-        self.redact_anchor = None
+        self.edit_ref = self.style = self.initial = None
         self._sync = False
         self._pages = OrderedDict()
         self._page_bytes = 0
@@ -801,10 +951,12 @@ class EditorTab(QWidget):
         self.tbtn.setCheckable(True)
         self.tbtn.toggled.connect(self.set_text_mode)
         r3.addWidget(self.tbtn)
-        self.rbtn = QPushButton("🧹 Замазать (2 клика)")
-        self.rbtn.setCheckable(True)
-        self.rbtn.toggled.connect(self.set_redact_mode)
-        r3.addWidget(self.rbtn)
+        self.font_btn = QPushButton("Изменить текст и шрифт…")
+        self.font_btn.setToolTip("Изменить выбранную надпись двойным щелчком")
+        self.font_btn.clicked.connect(self.edit_text)
+        self.font_btn.hide()
+        r3.addWidget(self.font_btn)
+        r3.addWidget(QLabel("Углы — размер   •   Зелёный круг — поворот"))
         r3.addStretch()
         root.addLayout(r3)
         self.image_bar = QWidget()
@@ -827,7 +979,7 @@ class EditorTab(QWidget):
         self.angle.valueChanged.connect(self.resize_staged)
         controls.addWidget(QLabel("Угол"))
         controls.addWidget(self.angle)
-        for text, slot in (("Применить", self.commit_image), ("Убрать", self.drop_staged)):
+        for text, slot in (("Применить", self.commit_image), ("Удалить объект", self.delete_object), ("Отмена", self.cancel_object)):
             button = QPushButton(text)
             button.clicked.connect(slot)
             controls.addWidget(button)
@@ -846,9 +998,13 @@ class EditorTab(QWidget):
         self.thumbs.model().rowsMoved.connect(self.apply_order)
         self.scene = QGraphicsScene(self)
         self.view = PageView(self.scene)
+        self.view.owner = self
+        self.view.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.view.setBackgroundBrush(QColor("#858b94"))
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.view.width_spin, self.view.height_spin, self.view.turn = self.iw, self.ih, self.angle
+        self.view.free_size = lambda: not self.lock_ratio.isChecked()
         self.view.clicked.connect(self.canvas_click)
         self.view.zoom_delta.connect(self.zoom_by)
         sp = QSplitter()
@@ -857,6 +1013,7 @@ class EditorTab(QWidget):
         sp.setSizes([120, 1100])
         root.addWidget(sp, 1)
 
+        QShortcut(QKeySequence("Esc"), self, self.cancel_object)
         QShortcut(QKeySequence.Save, self, self.save)
         QShortcut(QKeySequence.Undo, self, self.do_undo)
         QShortcut(QKeySequence.Redo, self, self.do_redo)
@@ -873,7 +1030,7 @@ class EditorTab(QWidget):
             self.show_page(row)
 
     def confirm_close(self):
-        if self.doc is None or (self._revision is self._saved and not self.staged):
+        if self.doc is None or (self._revision is self._saved and not self.pending()):
             return True
         box = QMessageBox(self)
         box.setWindowTitle("Несохранённые изменения")
@@ -882,7 +1039,7 @@ class EditorTab(QWidget):
         name = self.path.name if self.path else "документ"
         box.setText(f"Сохранить изменения в «{name}»?")
         if self.staged:
-            box.setInformativeText("При сохранении картинка будет вставлена в текущем положении.")
+            box.setInformativeText("Объект останется доступен для редактирования в MiniAcro.")
         yes = box.addButton("Сохранить", QMessageBox.AcceptRole)
         no = box.addButton("Не сохранять", QMessageBox.DestructiveRole)
         cancel = box.addButton("Отмена", QMessageBox.RejectRole)
@@ -896,10 +1053,10 @@ class EditorTab(QWidget):
             return True
         if box.clickedButton() is yes:
             self.save()
-            return self.doc is not None and self._revision is self._saved and not self.staged
+            return self.doc is not None and self._revision is self._saved and not self.pending()
         return False
 
-    def open_pdf(self, path=None):
+    def open_pdf(self, path=None, confirmed=False):
         if dialog_open():
             return
         with FileDialogGuard():
@@ -909,7 +1066,7 @@ class EditorTab(QWidget):
                 if not f:
                     return
                 path = f
-        if not self.confirm_close():
+        if not confirmed and not self.confirm_close():
             return
         with FileDialogGuard():
             remember_dir("open", path)
@@ -933,6 +1090,7 @@ class EditorTab(QWidget):
             self.staged = None
             self.undo_stack = []
             self.redo_stack = []
+            self.tbtn.setChecked(False)
             self._revision = self._saved = object()
             self.doc, self.path = doc, Path(path)
             self._full_save = False
@@ -1025,7 +1183,6 @@ class EditorTab(QWidget):
 
     def show_page(self, i: int):
         self.drop_staged()
-        self.redact_anchor = None
         self.scene.clear()
         if self.doc is None or i < 0 or i >= len(self.doc):
             self.info.setText("Файл не открыт")
@@ -1036,7 +1193,7 @@ class EditorTab(QWidget):
         name = self.path.name if self.path else "новый"
         self.info.setText(f"Стр. {i+1}/{len(self.doc)}  ·  {self.zoom:.0%}  ·  {name}")
 
-    def push_undo(self):
+    def push_undo(self, snapshot=None):
         if self.doc:
             self._invalidate_pages()
             row = self.staged_row if self.staged else self.thumbs.currentRow()
@@ -1045,7 +1202,7 @@ class EditorTab(QWidget):
                 self._pending_thumbs[row] = None
                 self._schedule_thumbs()
             try:
-                self.undo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
+                self.undo_stack.append((self._revision, snapshot or self.doc.tobytes(deflate=True)))
                 del self.undo_stack[:-8]
                 self.redo_stack.clear()
             except Exception:
@@ -1055,7 +1212,7 @@ class EditorTab(QWidget):
 
     def do_undo(self):
         if self.staged:
-            self.drop_staged()
+            self.cancel_object()
             return
         if not self.undo_stack or self.doc is None:
             return
@@ -1205,7 +1362,7 @@ class EditorTab(QWidget):
             self.refresh(len(self.doc) - added)
 
     def extract(self):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         rows = sorted(self._rows())
         if not rows:
@@ -1230,7 +1387,7 @@ class EditorTab(QWidget):
         QMessageBox.information(self, "Готово", f"Сохранено страниц: {len(rows)}")
 
     def split(self):
-        if not self._need():
+        if not self._need() or not self.commit_image():
             return
         with FileDialogGuard():
             s, ok = QInputDialog.getText(self, "Разрезать",
@@ -1286,7 +1443,11 @@ class EditorTab(QWidget):
         if self.staged and not self.commit_image():
             return
         self.tbtn.setChecked(False)
-        self.rbtn.setChecked(False)
+        self.begin_object(data, pm)
+
+    def begin_object(self, data, pm, style=None):
+        self.style = style
+        self.font_btn.setVisible(bool(style))
         self.staged_row = self.thumbs.currentRow()
         self.image_data = data
         self.staged_orig = pm
@@ -1303,7 +1464,9 @@ class EditorTab(QWidget):
         area = self.view.mapToScene(self.view.viewport().rect()).boundingRect().intersected(self.scene.sceneRect())
         self.staged.setPos(area.center())
         self.view.setDragMode(QGraphicsView.NoDrag)
-        self.info.setText("Перетащите картинку. При смене страницы она применится.")
+        self.info.setText("Перетащите объект мышью. Esc — отменить, Delete — удалить.")
+        self.staged.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
+        self.view.setFocus()
 
     def resize_staged(self, *_):
         if not self.staged:
@@ -1324,125 +1487,167 @@ class EditorTab(QWidget):
         self.staged.setTransform(QTransform().rotate(self.angle.value()).scale(
             w/pm.width(), h/pm.height()))
         self.staged.setPos(center)
+        self.view.viewport().update()
 
     def drop_staged(self):
+        self.view.gesture = None
         if self.staged:
             self.scene.removeItem(self.staged)
             self.staged = self.staged_orig = self.image_data = None
             self.thumbs.setDragEnabled(True)
             self.image_bar.hide()
             self.info.setText("Картинка убрана")
-        if not self.text_mode and not self.redact_mode:
+            self.edit_ref = self.style = self.initial = None
+            self.font_btn.hide()
+            self.view.viewport().update()
+        if not self.text_mode:
             self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+
+    def state(self):
+        pt = self.staged.pos()/self.zoom
+        return (round(pt.x(),4), round(pt.y(),4), self.iw.value(), self.ih.value(),
+                self.angle.value(), self.style)
+
+    def pending(self):
+        return bool(self.staged and self.state() != self.initial)
+
+    def cancel_object(self):
+        if self.staged:
+            self.show_page(self.staged_row)
+
+    def delete_object(self):
+        if self.staged:
+            if self.edit_ref:
+                self.push_undo()
+                detach(self.doc[self.staged_row], self.edit_ref)
+                self._full_save = True
+            self.cancel_object()
+
+    def select_object(self, pos):
+        if self.doc is None:
+            return False
+        if self.staged:
+            if self.staged.contains(self.staged.mapFromScene(pos)):
+                return False
+            if not self.commit_image():
+                return True
+        row = self.thumbs.currentRow()
+        if row < 0:
+            return False
+        page = self.doc[row]
+        for ref, center, w, h, angle, style in object_records(page):
+            local = QTransform().rotate(-angle).map(pos/self.zoom-center)
+            if abs(local.x()) > w/2 or abs(local.y()) > h/2:
+                continue
+            try:
+                if style:
+                    data, pm = self.text_preview(style)
+                else:
+                    kind, src = self.doc.xref_get_key(ref, "MiniAcroSource")
+                    if kind != "xref":
+                        continue
+                    data = self.doc.xref_stream(int(src.split()[0]))
+                    pm = QPixmap()
+                    if not pm.loadFromData(data):
+                        continue
+                # Render a private copy so cancelling never mutates the original.
+                with fitz.open(stream=self.doc.tobytes(), filetype="pdf") as clone:
+                    detach(clone[row], ref)
+                    background = qpixmap(clone[row], self.zoom)
+            except Exception as exc:
+                QMessageBox.warning(self, "Объект", str(exc))
+                return True
+            self.scene.clear()
+            self.scene.addPixmap(background)
+            self.begin_object(data, pm, style)
+            self.edit_ref = ref
+            self.lock_ratio.setChecked(False)
+            self.iw.setValue(w/MM)
+            self.ih.setValue(h/MM)
+            self.lock_ratio.setChecked(abs(w*pm.height()/pm.width()-h)<.1)
+            self.angle.setValue(angle)
+            self.staged.setPos(center*self.zoom)
+            self.initial = self.state()
+            return False
+        return False
 
     def commit_image(self):
         if not self.staged:
             return True
+        if not self.pending():
+            self.cancel_object()
+            return True
         row = self.staged_row
-        center = self.staged.sceneBoundingRect().center() / self.zoom
+        x,y,w,h,angle,style = self.state()
         page = self.doc[row]
+        old = self.doc.xref_get_key(page.xref, "Contents")[1]
         try:
-            self.push_undo()
-            put_picture(page, self.image_data, center.x(), center.y(),
-                        self.iw.value()*MM, self.ih.value()*MM, self.angle.value())
+            snapshot = self.doc.tobytes(deflate=True)
+            if self.edit_ref:
+                detach(page, self.edit_ref)
+            put_picture(page, self.image_data, x, y, w*MM, h*MM, angle, bool(style))
+            remember_layer(page, x, y, w*MM, h*MM, angle, style, self.image_data)
         except Exception as exc:
-            QMessageBox.warning(self, "Картинка", str(exc))
+            self.doc.xref_set_key(page.xref, "Contents", old)
+            QMessageBox.warning(self, "Вставка", str(exc))
             return False
-        self.drop_staged()
+        if self.edit_ref:
+            self._full_save = True
+        self.push_undo(snapshot)
         self.show_page(row)
         return True
-
-    def set_redact_mode(self, on):
-        if on and not self.commit_image():
-            self.rbtn.setChecked(False)
-            return
-        self.redact_mode = on
-        self.redact_anchor = None
-        if on and self.tbtn.isChecked():
-            self.tbtn.setChecked(False)
-        self.view.setDragMode(
-            QGraphicsView.NoDrag if (on or self.text_mode) else QGraphicsView.ScrollHandDrag)
-
-    def redact_click(self, pt: QPointF):
-        row = self.thumbs.currentRow()
-        if not (0 <= row < len(self.doc)):
-            return
-        x, y = pt.x() / self.zoom, pt.y() / self.zoom
-        if self.redact_anchor is None:
-            self.show_page(row)
-            self.redact_anchor = (x, y)
-            self.scene.addEllipse(x * self.zoom - 5, y * self.zoom - 5, 10, 10,
-                                  QColor(200, 0, 0), QColor(200, 0, 0))
-            self.info.setText("Замазка: теперь кликни в противоположный угол области")
-            return
-        x0, y0 = self.redact_anchor
-        rect = fitz.Rect(min(x0, x), min(y0, y), max(x0, x), max(y0, y))
-        self.redact_anchor = None
-        if rect.width < 2 or rect.height < 2:
-            self.rbtn.setChecked(False)
-            self.show_page(row)
-            return
-        page = self.doc[row]
-        if page.rotation:
-            rect *= page.derotation_matrix
-        self.push_undo()
-        page.add_redact_annot(rect, fill=(0, 0, 0))
-        self._full_save = True  # Не оставляем прежний текст в старой ревизии PDF.
-        page.apply_redactions()
-        self.rbtn.setChecked(False)
-        self.show_page(row)
 
     def set_text_mode(self, on):
         if on and not self.commit_image():
             self.tbtn.setChecked(False)
             return
         self.text_mode = on
-        if on and self.rbtn.isChecked():
-            self.rbtn.setChecked(False)
-        self.view.setDragMode(
-            QGraphicsView.NoDrag if (on or self.redact_mode) else QGraphicsView.ScrollHandDrag)
+        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
 
-    def canvas_click(self, pt: QPointF):
-        if not self._need():
-            return
-        if self.redact_mode:
-            self.redact_click(pt)
-            return
-        if not self.text_mode:
-            return
-        row = self.thumbs.currentRow()
-        if not (0 <= row < len(self.doc)):
-            return
-        with FileDialogGuard():
-            dlg = TextDialog(self)
-            if dlg.exec() != QDialog.Accepted:
-                return
-            text = dlg.txt.toPlainText()
-            if not text.strip():
-                return
-            size, col = dlg.size.value(), dlg.color
-        page = self.doc[row]
-        font = find_font()
-        # Валидация ДО снимка undo — иначе получаем пустой шаг в истории
-        if font is None and has_non_ascii(text):
-            QMessageBox.warning(self, "Текст",
-                                "Кириллица не вставлена: TTF-шрифт не найден.\n"
-                                "Установи Arial / DejaVuSans / LiberationSans.")
+    def canvas_click(self, pt):
+        if self.text_mode and self.doc and self.scene.sceneRect().contains(pt):
             self.tbtn.setChecked(False)
+            self.edit_text(pt)
+
+    def text_preview(self, style):
+        data = lettering(style)
+        with fitz.open(stream=data, filetype="pdf") as pdf:
+            pix = pdf[0].get_pixmap(matrix=fitz.Matrix(3,3), alpha=True)
+            pm = QPixmap.fromImage(QImage(pix.samples, pix.width, pix.height, pix.stride,
+                                          QImage.Format_RGBA8888_Premultiplied).copy())
+        return data, pm
+
+    def edit_text(self, point=None):
+        dlg = TextDialog(self)
+        if self.style:
+            text, family, size, color = self.style
+            dlg.txt.setPlainText(text)
+            dlg.family.setCurrentFont(QFont(family))
+            dlg.size.setValue(size)
+            dlg.color = QColor(color)
+            dlg.cbtn.setStyleSheet(f"background:{color}")
+            dlg.setWindowTitle("Изменить надпись")
+        with FileDialogGuard():
+            if dlg.exec() != QDialog.Accepted or not dlg.txt.toPlainText().strip():
+                return
+        style = [dlg.txt.toPlainText(), dlg.family.currentFont().family(),
+                 dlg.size.value(), dlg.color.name()]
+        try:
+            data, pm = self.text_preview(style)
+        except Exception as exc:
+            QMessageBox.warning(self, "Текст", str(exc))
             return
-        self.push_undo()
-        x, y = pt.x() / self.zoom, pt.y() / self.zoom
-        for line in text.splitlines():
-            p = fitz.Point(x, y)
-            if page.rotation:
-                p *= page.derotation_matrix
-            if not insert_text_best(page, p, line, size,
-                                    (col.redF(), col.greenF(), col.blueF()), font):
-                QMessageBox.warning(self, "Текст", f"Строка не вставлена: {line[:40]}")
-                break
-            y += size * 1.25
-        self.tbtn.setChecked(False)
-        self.show_page(row)
+        if self.staged:
+            self.style, self.image_data, self.staged_orig = style, data, pm
+            center = self.staged.pos()
+            self.staged.setPixmap(pm)
+        else:
+            self.begin_object(data, pm, style)
+            center = point + QPointF(pm.width()/6, pm.height()/6)*self.zoom
+        self.lock_ratio.setChecked(True)
+        self.iw.setValue(pm.width()/3/MM)
+        self.resize_staged()
+        self.staged.setPos(center)
 
     def zoom_by(self, d):
         zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
@@ -1456,6 +1661,11 @@ class EditorTab(QWidget):
         self.zoom = zoom
         self.show_page(self.thumbs.currentRow())
         if item:
+            if self.edit_ref:
+                with fitz.open(stream=self.doc.tobytes(), filetype="pdf") as clone:
+                    detach(clone[self.staged_row], self.edit_ref)
+                    self.scene.clear()
+                    self.scene.addPixmap(qpixmap(clone[self.staged_row], zoom))
             self.staged = item
             self.scene.addItem(item)
             item.setPos(center * zoom)
@@ -2172,6 +2382,13 @@ class StampTab(QWidget):
         self.stamp_angle.valueChanged.connect(self._update_ghost)
         pr.addWidget(QLabel("Угол картинки"))
         pr.addWidget(self.stamp_angle)
+        self.opacity = QSpinBox()
+        self.opacity.setRange(5,100)
+        self.opacity.setValue(100)
+        self.opacity.setSuffix("%")
+        self.opacity.valueChanged.connect(self._update_ghost)
+        pr.addWidget(QLabel("Непрозрачность"))
+        pr.addWidget(self.opacity)
         self.pages_choice = QComboBox()
         self.pages_choice.addItems(["Все страницы", "Только первая", "Только последняя"])
         self.pages_choice.setToolTip("Выберите страницы для вставки в каждом документе")
@@ -2232,9 +2449,13 @@ class StampTab(QWidget):
         rl.addLayout(pc)
         self.scene = QGraphicsScene(self)
         self.view = PageView(self.scene)
+        self.view.owner = self
+        self.view.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.view.setBackgroundBrush(QColor("#858b94"))
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.NoDrag)
+        self.view.width_spin, self.view.height_spin, self.view.turn = self.sw, self.sh, self.stamp_angle
+        self.view.free_size = lambda: self.stretch_cb.isChecked()
         self.view.clicked.connect(self.on_canvas_click)
         self.view.dragged.connect(self.on_canvas_click)
         self.view.zoom_delta.connect(self.zoom_by)
@@ -2600,7 +2821,7 @@ class StampTab(QWidget):
             w_px/pm.width(), h_px/pm.height()))
         item.setTransformationMode(Qt.SmoothTransformation)
         item.setPos(x0 + w_px/2, y0 + h_px/2)
-        item.setOpacity(0.85)
+        item.setOpacity(self.opacity.value()/100)
         item.setZValue(10)
         self.scene.addItem(item)
 
@@ -2731,7 +2952,16 @@ class StampTab(QWidget):
             return
         files = list(self.files)
         try:
-            stamp_data = picture_bytes(self.stamp_path)
+            tmp_image = None
+            try:
+                if self.opacity.value()<100:
+                    tmp_image = make_transparent_png(self.stamp_path, self.opacity.value()/100)
+                    if not tmp_image:
+                        raise ValueError("Не удалось изменить прозрачность")
+                stamp_data = picture_bytes(tmp_image or self.stamp_path)
+            finally:
+                if tmp_image:
+                    Path(tmp_image).unlink(missing_ok=True)
         except Exception as exc:
             QMessageBox.warning(self, "Картинка", str(exc))
             return
@@ -2779,6 +3009,7 @@ class StampTab(QWidget):
                     try:
                         if doc.needs_pass:
                             raise RuntimeError("защищён паролем")
+                        src_ref = None
                         deltas = rotations_copy.get(f, {})
                         orig = orig_cache.get(f) or [doc[j].rotation for j in range(len(doc))]
                         for pi in range(len(doc)):
@@ -2793,6 +3024,8 @@ class StampTab(QWidget):
                             h_pt = ph * pos[3] if stretch else w_pt * stamp_ratio
                             cx, cy = positions.get(f, pos[:2])
                             put_picture(page, stamp_data, cx * pw, cy * ph, w_pt, h_pt, angle)
+                            src_ref = remember_layer(page, cx*pw, cy*ph, w_pt, h_pt,
+                                                     angle, None, stamp_data, src_ref)
                         target = out / f.name
                         _save_as(doc, target, garbage=3, deflate=True)
                         ok += 1
@@ -2885,7 +3118,7 @@ class BatchTab(QWidget):
         self.opts.addWidget(self._page_merge())
         self.opts.addWidget(self._page_bates())
         self.opts.addWidget(self._page_watermark())
-        self.opts.addWidget(self._page_watermark_img())
+        self.opts.addWidget(QWidget())  # Handled by StampTab
         self.opts.addWidget(self._page_crop())
         self.opts.addWidget(self._page_encrypt())
         self.opts.addWidget(self._page_compress())
@@ -2974,45 +3207,6 @@ class BatchTab(QWidget):
         f.addRow("Угол, °:", self.wm_angle)
         f.addRow("Цвет:", self.wm_btn)
         return w
-
-    def _page_watermark_img(self):
-        w = QWidget()
-        f = QFormLayout(w)
-        self.wmi_path = QLineEdit()
-        self.wmi_path.setReadOnly(True)
-        self.wmi_btn = QPushButton("Выбрать картинку…")
-        self.wmi_btn.clicked.connect(self._pick_wmi)
-        self.wmi_opacity = QDoubleSpinBox()
-        self.wmi_opacity.setRange(0.05, 1.0)
-        self.wmi_opacity.setSingleStep(0.05)
-        self.wmi_opacity.setDecimals(2)
-        self.wmi_opacity.setValue(0.70)
-        self.wmi_w = QDoubleSpinBox()
-        self.wmi_w.setRange(0.02, 1.0)
-        self.wmi_w.setSingleStep(0.01)
-        self.wmi_w.setDecimals(2)
-        self.wmi_w.setValue(0.25)
-        self.wmi_pos = QComboBox()
-        self.wmi_pos.addItems(["Низ справа", "Низ по центру", "Верх справа",
-                               "Верх по центру", "Центр"])
-        h = QHBoxLayout()
-        h.addWidget(self.wmi_path, 1)
-        h.addWidget(self.wmi_btn)
-        f.addRow("Картинка:", h)
-        f.addRow("Прозрачность:", self.wmi_opacity)
-        f.addRow("Ширина (доля стр.):", self.wmi_w)
-        f.addRow("Позиция:", self.wmi_pos)
-        f.addRow(QLabel("Накладывается на каждую страницу всех файлов.\n"
-                        "Для прозрачности нужен Pillow (pip install Pillow)."))
-        return w
-
-    def _pick_wmi(self):
-        f, _ = QFileDialog.getOpenFileName(
-            self, "Картинка-водяной знак", last_dir("stamp"),
-            "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)")
-        if f:
-            remember_dir("stamp", f)
-            self.wmi_path.setText(f)
 
     def _page_crop(self):
         w = QWidget()
@@ -3189,12 +3383,6 @@ class BatchTab(QWidget):
                     self, "Перезапись",
                     f"«{name}» уже существует. Перезаписать?") != QMessageBox.Yes:
                 return
-        if op == 3:
-            wp = self.wmi_path.text().strip()
-            if not wp:
-                return QMessageBox.warning(self, "Картинка", "Выбери картинку для водяного знака.")
-            if not Path(wp).exists():
-                return QMessageBox.warning(self, "Картинка", f"Файл не найден: {wp}")
         if op == 5:
             if not self.e_pw.text():
                 return QMessageBox.warning(self, "Пароль", "Введи пароль.")
@@ -3278,10 +3466,6 @@ class BatchTab(QWidget):
         wm = (self.wm_text.text().strip() or "DRAFT", self.wm_size.value(),
               self.wm_opacity.value(), self.wm_angle.value(),
               (self.wm_color.redF(), self.wm_color.greenF(), self.wm_color.blueF()))
-        wmi_path = self.wmi_path.text().strip()
-        wmi_opacity = self.wmi_opacity.value()
-        wmi_w = self.wmi_w.value()
-        wmi_pos_i = self.wmi_pos.currentIndex()
         crop = (self.c_top.value(), self.c_right.value(),
                 self.c_bottom.value(), self.c_left.value())
         pw_text = self.e_pw.text()
@@ -3305,157 +3489,114 @@ class BatchTab(QWidget):
             n = len(files)
             counter = {'num': b_start}
             common_txt_buffer: list[str] = []
-            wmi_img = wmi_path
-            wmi_tmp = None
-            wmi_ratio = 1.0
-            if op == 3:
-                if wmi_opacity < 0.99:
-                    wmi_tmp = make_transparent_png(wmi_path, wmi_opacity)
-                    if wmi_tmp:
-                        wmi_img = wmi_tmp
-                    else:
-                        w.log.emit("Прозрачность пропущена: нет Pillow "
-                                   "(pip install Pillow)")
-                wmi_ratio = image_ratio(wmi_img)
-                w.log.emit(f"Картинка-знак: {Path(wmi_img).name}, "
-                           f"прозрачность {wmi_opacity:.2f}")
-            try:
-                for i, p in enumerate(files, 1):
-                    if w.isInterruptionRequested():
-                        w.log.emit("Прервано пользователем")
-                        break
-                    w.log.emit(f"[{i}/{n}] {p.name}")
-                    first_number = counter['num']
+            for i, p in enumerate(files, 1):
+                if w.isInterruptionRequested():
+                    w.log.emit("Прервано пользователем")
+                    break
+                w.log.emit(f"[{i}/{n}] {p.name}")
+                first_number = counter['num']
+                try:
+                    doc = fitz.open(str(p))
                     try:
-                        doc = fitz.open(str(p))
-                        try:
-                            if doc.needs_pass:
-                                raise RuntimeError("защищён паролем")
-                            if op == 1:
-                                for pi, page in enumerate(doc, 1):
-                                    label = f"{prefix}{counter['num']:0{digits}d}"
-                                    counter['num'] += 1
-                                    pr = page.rect
-                                    lw = text_width(label, bsize, font)
-                                    if pos_i == 0:
-                                        pt = fitz.Point((pr.width - lw) / 2, pr.height - 18)
-                                    elif pos_i == 1:
-                                        pt = fitz.Point((pr.width - lw) / 2, 24)
-                                    elif pos_i == 2:
-                                        pt = fitz.Point(pr.width - lw - 18, pr.height - 18)
-                                    else:
-                                        pt = fitz.Point(pr.width - lw - 18, 24)
-                                    if page.rotation:
-                                        pt *= page.derotation_matrix
-                                    if not insert_text_best(page, pt, label, bsize,
-                                                            (0, 0, 0), font):
-                                        raise RuntimeError(f"стр. {pi}: номер не вставлен (нужен TTF)")
-                                _save_as(doc, out / p.name, garbage=3, deflate=True)
-                                ok += 1
-                            elif op == 2:
-                                for page in doc:
-                                    draw_watermark(page, wm[0], wm[1], wm[2],
-                                                   wm[3], wm[4], font)
-                                _save_as(doc, out / p.name, garbage=3, deflate=True)
-                                ok += 1
-                            elif op == 3:
-                                for page in doc:
-                                    pw, ph = page.rect.width, page.rect.height
-                                    w_pt = pw * wmi_w
-                                    h_pt = w_pt * wmi_ratio
-                                    if wmi_pos_i == 0:
-                                        x0, y0 = pw - w_pt - 20, ph - h_pt - 20
-                                    elif wmi_pos_i == 1:
-                                        x0, y0 = pw / 2 - w_pt / 2, ph - h_pt - 20
-                                    elif wmi_pos_i == 2:
-                                        x0, y0 = pw - w_pt - 20, 20
-                                    elif wmi_pos_i == 3:
-                                        x0, y0 = pw / 2 - w_pt / 2, 20
-                                    else:
-                                        x0, y0 = pw / 2 - w_pt / 2, ph / 2 - h_pt / 2
-                                    rect = fitz.Rect(x0, y0, x0 + w_pt, y0 + h_pt)
-                                    if page.rotation:
-                                        rect *= page.derotation_matrix
-                                    page.insert_image(rect, rotate=page.rotation, filename=wmi_img,
-                                                      overlay=True, keep_proportion=True)
-                                _save_as(doc, out / p.name, garbage=3, deflate=True)
-                                ok += 1
-                            elif op == 4:
-                                for pi in range(len(doc)):
-                                    page = doc[pi]
-                                    r = page.rect
-                                    nr = fitz.Rect(r.x0 + crop[3] * MM, r.y0 + crop[0] * MM,
-                                                   r.x1 - crop[1] * MM, r.y1 - crop[2] * MM)
-                                    if nr.width < 24 or nr.height < 24:
-                                        raise RuntimeError(
-                                            f"стр. {pi + 1}: поля слишком большие, "
-                                            f"остаток {nr.width:.0f}×{nr.height:.0f} pt")
-                                    nr *= page.derotation_matrix
-                                    offset = page.cropbox.tl
-                                    page.set_cropbox(nr + (offset.x, offset.y, offset.x, offset.y))
-                                _save_as(doc, out / p.name, garbage=3, deflate=True)
-                                ok += 1
-                            elif op == 5:
-                                _save_as(doc, out / p.name,
-                                         encryption=fitz.PDF_ENCRYPT_AES_256,
-                                         user_pw=pw_text, owner_pw=pw_text,
-                                         permissions=fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY,
-                                         garbage=3, deflate=True)
-                                ok += 1
-                            elif op == 6:
-                                if do_subset:
-                                    try:
-                                        doc.subset_fonts()
-                                    except Exception as e:
-                                        w.log.emit(f"   шрифты: {e}")
-                                _save_as(doc, out / p.name, garbage=4,
-                                         deflate=True, clean=True)
-                                ok += 1
-                            elif op == 7:
-                                stem = sanitize(p.stem)
-                                for pi, page in enumerate(doc, 1):
-                                    pix = page.get_pixmap(dpi=ex_dpi, alpha=False)
-                                    fname = f"{stem}_p{pi:03d}.{ex_fmt}"
-                                    if ex_fmt == "jpg":
-                                        data = pix.tobytes("jpeg", jpg_quality=ex_quality)
-                                    else:
-                                        data = pix.tobytes("png")
-                                    with output_file(out / fname) as tmp:
-                                        tmp.write_bytes(data)
-                                ok += 1
-                            elif op == 8:
-                                full = "\n".join(page.get_text() for page in doc)
-                                if txt_join:
-                                    common_txt_buffer.append(
-                                        f"===== {p.name} =====\n{full}\n")
+                        if doc.needs_pass:
+                            raise RuntimeError("защищён паролем")
+                        if op == 1:
+                            for pi, page in enumerate(doc, 1):
+                                label = f"{prefix}{counter['num']:0{digits}d}"
+                                counter['num'] += 1
+                                pr = page.rect
+                                lw = text_width(label, bsize, font)
+                                if pos_i == 0:
+                                    pt = fitz.Point((pr.width - lw) / 2, pr.height - 18)
+                                elif pos_i == 1:
+                                    pt = fitz.Point((pr.width - lw) / 2, 24)
+                                elif pos_i == 2:
+                                    pt = fitz.Point(pr.width - lw - 18, pr.height - 18)
                                 else:
-                                    with output_file(out / (sanitize(p.stem) + ".txt")) as tmp:
-                                        tmp.write_text(full, encoding="utf-8")
-                                ok += 1
-                            elif op == 9:
-                                cur_meta = dict(doc.metadata or {})
-                                for k, v in meta.items():
-                                    if v:
-                                        cur_meta[k] = v
-                                doc.set_metadata(cur_meta)
-                                _save_as(doc, out / p.name, garbage=3, deflate=True)
-                                ok += 1
-                        finally:
-                            try:
-                                doc.close()
-                            except Exception:
-                                pass
-                    except Exception as e:
-                        counter['num'] = first_number
-                        bad += 1
-                        w.log.emit(f"   ОШИБКА: {e}")
-                    w.report_progress(i, n)
-            finally:
-                if wmi_tmp:
-                    try:
-                        os.unlink(wmi_tmp)
-                    except OSError:
-                        pass
+                                    pt = fitz.Point(pr.width - lw - 18, 24)
+                                if page.rotation:
+                                    pt *= page.derotation_matrix
+                                if not insert_text_best(page, pt, label, bsize,
+                                                        (0, 0, 0), font):
+                                    raise RuntimeError(f"стр. {pi}: номер не вставлен (нужен TTF)")
+                            _save_as(doc, out / p.name, garbage=3, deflate=True)
+                            ok += 1
+                        elif op == 2:
+                            for page in doc:
+                                draw_watermark(page, wm[0], wm[1], wm[2],
+                                               wm[3], wm[4], font)
+                            _save_as(doc, out / p.name, garbage=3, deflate=True)
+                            ok += 1
+                        elif op == 4:
+                            for pi in range(len(doc)):
+                                page = doc[pi]
+                                r = page.rect
+                                nr = fitz.Rect(r.x0 + crop[3] * MM, r.y0 + crop[0] * MM,
+                                               r.x1 - crop[1] * MM, r.y1 - crop[2] * MM)
+                                if nr.width < 24 or nr.height < 24:
+                                    raise RuntimeError(
+                                        f"стр. {pi + 1}: поля слишком большие, "
+                                        f"остаток {nr.width:.0f}×{nr.height:.0f} pt")
+                                nr *= page.derotation_matrix
+                                offset = page.cropbox.tl
+                                page.set_cropbox(nr + (offset.x, offset.y, offset.x, offset.y))
+                            _save_as(doc, out / p.name, garbage=3, deflate=True)
+                            ok += 1
+                        elif op == 5:
+                            _save_as(doc, out / p.name,
+                                     encryption=fitz.PDF_ENCRYPT_AES_256,
+                                     user_pw=pw_text, owner_pw=pw_text,
+                                     permissions=fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY,
+                                     garbage=3, deflate=True)
+                            ok += 1
+                        elif op == 6:
+                            if do_subset:
+                                try:
+                                    doc.subset_fonts()
+                                except Exception as e:
+                                    w.log.emit(f"   шрифты: {e}")
+                            _save_as(doc, out / p.name, garbage=4,
+                                     deflate=True, clean=True)
+                            ok += 1
+                        elif op == 7:
+                            stem = sanitize(p.stem)
+                            for pi, page in enumerate(doc, 1):
+                                pix = page.get_pixmap(dpi=ex_dpi, alpha=False)
+                                fname = f"{stem}_p{pi:03d}.{ex_fmt}"
+                                if ex_fmt == "jpg":
+                                    data = pix.tobytes("jpeg", jpg_quality=ex_quality)
+                                else:
+                                    data = pix.tobytes("png")
+                                with output_file(out / fname) as tmp:
+                                    tmp.write_bytes(data)
+                            ok += 1
+                        elif op == 8:
+                            full = "\n".join(page.get_text() for page in doc)
+                            if txt_join:
+                                common_txt_buffer.append(
+                                    f"===== {p.name} =====\n{full}\n")
+                            else:
+                                with output_file(out / (sanitize(p.stem) + ".txt")) as tmp:
+                                    tmp.write_text(full, encoding="utf-8")
+                            ok += 1
+                        elif op == 9:
+                            cur_meta = dict(doc.metadata or {})
+                            for k, v in meta.items():
+                                if v:
+                                    cur_meta[k] = v
+                            doc.set_metadata(cur_meta)
+                            _save_as(doc, out / p.name, garbage=3, deflate=True)
+                            ok += 1
+                    finally:
+                        try:
+                            doc.close()
+                        except Exception:
+                            pass
+                except Exception as e:
+                    counter['num'] = first_number
+                    bad += 1
+                    w.log.emit(f"   ОШИБКА: {e}")
+                w.report_progress(i, n)
             if op == 8 and txt_join and common_txt_buffer and not bad and not w.isInterruptionRequested():
                 with output_file(out / txt_common) as tmp:
                     tmp.write_text("\n".join(common_txt_buffer), encoding="utf-8")
@@ -3498,18 +3639,23 @@ class Main(QMainWindow):
         self.batch = BatchTab()
         tabs = QTabWidget()
         tabs.addTab(self.editor, "📄 Редактор PDF")
-        tabs.addTab(self.rename, "🏷 Пакетное переименование")
-        tabs.addTab(self.convert, "🔄 Конвертация PDF ⇄ Word")
-        tabs.addTab(self.stamp, "Картинка в несколько PDF")
-        tabs.addTab(self.batch, "🧰 Пакетные операции")
+        self.tools = QWidget()
+        layout = QVBoxLayout(self.tools)
+        self.operation = self.batch.mode
+        layout.addWidget(self.operation)
+        self.operation.setItemText(3, "Вставить картинку / водяной знак")
+        self.operation.addItem("Переименовать файлы")
+        self.panels = QStackedWidget()
+        for panel in (self.batch, self.stamp, self.rename):
+            self.panels.addWidget(panel)
+        layout.addWidget(self.panels)
+        self.operation.currentIndexChanged.connect(self.change_operation)
+        tabs.addTab(self.tools, "Пакетные операции")
+        tabs.addTab(self.convert, "PDF ⇄ Word")
         self.setCentralWidget(tabs)
         self.tabs = tabs
-        for index, description in enumerate((
-                "Редактирование одного PDF", "Изменение имён файлов по шаблону",
-                "Преобразование PDF в Word и обратно",
-                "Одна картинка на выбранных страницах нескольких документов",
-                "Объединение, нумерация, сжатие, водяные знаки и другие операции")):
-            tabs.setTabToolTip(index, description)
+        self.last_tab = 0
+        tabs.currentChanged.connect(self.switch_tab)
         tips = {
             "⟲": "Повернуть выбранные страницы на 90° влево",
             "⟳": "Повернуть выбранные страницы на 90° вправо",
@@ -3523,8 +3669,8 @@ class Main(QMainWindow):
             "⟳ +90°": "Повернуть страницу вправо только для выбранного файла",
             "↺ Сброс": "Отменить повороты страниц выбранного файла",
             "Вставить картинку…": "Выберите файл, перетащите картинку на лист и настройте размер и угол",
-            "Применить": "Закрепить картинку на странице. До сохранения можно отменить через Ctrl+Z",
-            "Убрать": "Убрать текущую картинку без вставки в PDF",
+            "Применить": "Применить изменения. Щёлкните по объекту, чтобы снова его изменить",
+            "Удалить объект": "Удалить выделенную надпись или картинку • Delete",
             "Выбрать картинку…": "Выбрать одно изображение для всех PDF из списка",
             "Вставить во все PDF": "Записать PDF с картинкой в выбранную папку результата",
             "💾 Сохранить как…": "Сохранить настройки расположения картинки под новым именем",
@@ -3536,7 +3682,7 @@ class Main(QMainWindow):
             "➕ Объединить": "Добавить страницы других PDF в конец документа",
             "✂ Разрезать": "Разделить PDF на файлы по диапазонам страниц",
             "Извлечь страницы": "Сохранить выбранные страницы в отдельный PDF",
-            "🧹 Замазать (2 клика)": "Удалить содержимое области. Щёлкните по двум противоположным углам",
+
             "🅰 Текст (клик по странице)": "Нажмите кнопку, затем выберите место надписи на странице",
             "➕ Файлы": "Добавить один или несколько файлов в список",
             "📁 Папку": "Добавить подходящие файлы из папки и её подпапок",
@@ -3565,11 +3711,35 @@ class Main(QMainWindow):
         if app and self.dark_cb.isChecked():
             apply_theme(app, True)
 
+    def change_operation(self, index):
+        self.panels.setCurrentWidget({3:self.stamp, 10:self.rename}.get(index,self.batch))
+
+    def action_index(self):
+        if self.tabs.currentWidget() is self.tools:
+            return {self.rename:1, self.stamp:3, self.batch:4}[self.panels.currentWidget()]
+        return self.tabs.currentIndex()
+
+    def switch_tab(self, index):
+        if self.last_tab == 0 and index:
+            editor = self.editor
+            if not editor.confirm_close():
+                self.tabs.setCurrentIndex(0)
+                return
+            if editor.doc and (editor.pending() or editor._saved is not editor._revision):
+                # Explicit discard. If reopening fails keep the edits and stay here.
+                old = editor.doc
+                editor.open_pdf(editor.path, confirmed=True)
+                if old is editor.doc:
+                    self.tabs.setCurrentIndex(0)
+                    return
+        self.last_tab = index
+
     def prepare_job(self, active):
+        self.operation.setEnabled(False)
         # MuPDF не поддерживает параллельную обработку из разных потоков.
         self.setAcceptDrops(False)
         for i in range(self.tabs.count()):
-            self.tabs.setTabEnabled(i, self.tabs.widget(i) is active)
+            self.tabs.setTabEnabled(i, self.tabs.widget(i) is active or (i == 1 and active is self.panels.currentWidget()))
         self.editor._thumb_timer.stop()
         self.rename._preview_timer.stop()
         active.worker.finished.connect(self._job_finished)
@@ -3578,6 +3748,7 @@ class Main(QMainWindow):
         if getattr(self, "_closing", False):
             return
         self.setAcceptDrops(True)
+        self.operation.setEnabled(True)
         for i in range(self.tabs.count()):
             self.tabs.setTabEnabled(i, True)
         self.editor._schedule_thumbs()
@@ -3591,7 +3762,7 @@ class Main(QMainWindow):
         SETTINGS.setValue("ui/dark", dark)
 
     def _run_current(self):
-        i = self.tabs.currentIndex()
+        i = self.action_index()
         if i == 1:
             self.rename.apply()
         elif i == 2:
@@ -3602,9 +3773,9 @@ class Main(QMainWindow):
             self.batch.start()
 
     def _add_files_current(self):
-        if self.tabs.currentWidget() is self.stamp and not self.stamp.file_list.isEnabled():
+        if self.action_index() == 3 and not self.stamp.file_list.isEnabled():
             return
-        i = self.tabs.currentIndex()
+        i = self.action_index()
         if i == 0:
             self.editor.open_pdf()
         elif i == 1:
@@ -3620,8 +3791,10 @@ class Main(QMainWindow):
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit, QTextEdit)):
             return
-        i = self.tabs.currentIndex()
-        if i == 1:
+        i = self.action_index()
+        if i == 0:
+            self.editor.delete_object()
+        elif i == 1:
             self.rename.remove_sel()
         elif i == 2:
             self._remove_from_convert_list()
@@ -3700,7 +3873,7 @@ class Main(QMainWindow):
         files = []
         for p in paths:
             files.extend(iter_files(p, PDF_EXT | DOC_EXT | IMG_EXT) if p.is_dir() else [p])
-        i = self.tabs.currentIndex()
+        i = self.action_index()
         if i == 0:
             pdfs = [p for p in files if p.suffix.lower() == ".pdf"]
             if pdfs:
@@ -3945,7 +4118,7 @@ def selftest() -> int:
             assert (a.read_bytes(), b.read_bytes()) == (b"A", b"B")
             assert set(Path(td).iterdir()) == {a, b}
 
-    def t_redaction():
+    def t_layers():
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as td, patch.dict(globals(), {"QMessageBox": _MsgStub()}):
             path = Path(td) / "test.pdf"
@@ -3959,17 +4132,81 @@ def selftest() -> int:
             tab.doc = fitz.open(str(path))
             try:
                 tab.refresh()
-                tab.rbtn.setChecked(True)
-                tab.canvas_click(QPointF(40, 35) * tab.zoom)
-                assert tab.redact_anchor is not None
-                tab.canvas_click(QPointF(150, 85) * tab.zoom)
+                style = ["Привет", QFont().family(), 16, "#000000"]
+                data, pm = tab.text_preview(style)
+                tab.begin_object(data, pm, style)
+                tab.staged.setPos(QPointF(200,200))
+                assert tab.commit_image(), "Вставка"
                 tab.do_undo()
-                assert "REMOVE" in tab.doc[0].get_text()
+                assert not list(object_records(tab.doc[0]))
                 tab.do_redo()
                 tab.save()
+                tab.open_pdf(str(path))
+                tab.select_object(QPointF(200,200))
+                assert tab.style == style and not tab.pending()
+                tab.angle.setValue(25)
+                assert tab.pending() and tab.commit_image()
+                tab.save()
                 with fitz.open(str(path)) as saved:
-                    assert saved[0].get_text().strip() == "KEEP"
-                    assert path.read_bytes().count(b"startxref") == 1
+                    assert len(list(object_records(saved[0]))) == 1
+                    assert "KEEP" in saved[0].get_text()
+            finally:
+                if tab.doc is not None:
+                    tab.doc.close()
+                tab.close()
+
+    def t_reopen():
+        from unittest.mock import patch
+        from PySide6.QtTest import QTest
+        with tempfile.TemporaryDirectory() as td, patch.object(QMessageBox, "information"):
+            folder = Path(td)
+            paths = [folder / name for name in ("А.pdf", "Б.pdf")]
+            with fitz.open() as pdf:
+                pdf.new_page(width=320, height=400)
+                for path in paths:
+                    pdf.save(str(path))
+            logo = folder / "image.png"
+            pm = QPixmap(100,50)
+            pm.fill(QColor("red"))
+            assert pm.save(str(logo))
+            tab = EditorTab()
+            tab.resize(1100,800)
+            tab.show()
+            answers = []
+            def answer(box):
+                answers.append(box.text())
+                next(b for b in box.buttons() if b.text()=="Сохранить").click()
+                return 0
+            try:
+                tab.open_pdf(paths[0])
+                tab.stage_image(logo)
+                tab.staged.setPos(210,210)
+                app.processEvents()
+                view = tab.view
+                def drag(start, end):
+                    QTest.mousePress(view.viewport(), Qt.LeftButton, pos=view.mapFromScene(start))
+                    QTest.mouseMove(view.viewport(), view.mapFromScene(end))
+                    QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=view.mapFromScene(end))
+                corners = view.handles()
+                drag(corners[2], corners[2]+QPointF(40,20))
+                assert (view.handles()[0]-corners[0]).manhattanLength()<.2
+                assert tab.iw.value()>60
+                center = tab.staged.pos()
+                drag(view.handles()[4],center+QPointF(90,0))
+                assert abs(tab.angle.value()-90)<1
+                with patch.object(QMessageBox, "exec", answer):
+                    tab.open_pdf(paths[1])
+                    tab.rotate(90)
+                    tab.open_pdf(paths[0])
+                    tab.select_object(center)
+                    assert tab.staged and not tab.pending()
+                    tab.angle.setValue(30)
+                    tab.open_pdf(paths[1])
+                    tab.open_pdf(paths[0])
+                assert len(answers)==3 and tab.path==paths[0]
+                assert len(list(object_records(tab.doc[0])))==1
+                tab.select_object(center)
+                assert tab.angle.value()==30
             finally:
                 if tab.doc is not None:
                     tab.doc.close()
@@ -4003,7 +4240,8 @@ def selftest() -> int:
 
     check("Обмен имён и откат", t_rename_swap)
     check("Сбой в середине переименования", t_rename_failure)
-    check("Замазка, отмена, повтор и сохранение", t_redaction)
+    check("Мышь и повторное сохранение двух PDF", t_reopen)
+    check("Редактирование надписи после сохранения", t_layers)
     check("Сохранение исходного файла при сбое", t_failed_save)
     check("Пакетная обработка: совпадение имён PDF", t_batch_pdf_names)
     check("sanitize", t_sanitize)
@@ -4025,10 +4263,10 @@ def selftest() -> int:
 
     def t_gui():
         win = Main()
-        assert win.batch.mode.count() == win.batch.opts.count(), \
+        assert win.batch.mode.count() == win.batch.opts.count()+1, \
             "число операций != число страниц настроек"
-        assert win.batch.mode.count() == 10
-        assert "Картинка" in win.batch.mode.itemText(3)
+        assert win.batch.mode.count() == 11 and win.tabs.count() == 3
+        assert "картинк" in win.batch.mode.itemText(3)
         for tab in (win.convert, win.stamp, win.batch):
             assert hasattr(tab, "eta_label"), "нет ETA"
             assert hasattr(tab, "_update_progress"), "нет _update_progress"
@@ -4060,7 +4298,7 @@ def desktop_check(app, win):
 
     app.processEvents()
     print("Qt:", app.platformName(), "OS:", platform.platform())
-    assert win.isVisible() and win.tabs.count() == 5 and not win.grab().isNull()
+    assert win.isVisible() and win.tabs.count() == 3 and not win.grab().isNull()
     with tempfile.TemporaryDirectory() as td:
         folder = Path(td)
         path = folder / "Тест запуска.pdf"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.19-desktop.1
+VERSION: 2026.12.19-pro.1
 Вкладки: редактор PDF, пакетные операции, конвертация.
 Зависимости:
     pip install PySide6 PyMuPDF
@@ -43,7 +43,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF, QSetting
 from PySide6.QtGui import (QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence,
                            QShortcut)
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
+    QTabBar, QMenu, QBoxLayout, QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QFileDialog, QListWidget, QListWidgetItem, QGraphicsView, QGraphicsScene,
     QGraphicsPixmapItem, QGraphicsItem, QSplitter, QMessageBox, QInputDialog,
     QLineEdit, QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
@@ -351,12 +351,50 @@ QScrollBar::add-line, QScrollBar::sub-line { background: none; }
 """
 
 
+PRO_QSS = """
+QWidget {font-size:13px; color:#192537;}
+QMainWindow, QDialog, QTabWidget::pane, QStackedWidget {background:#f5f7fa; border:0;}
+QTabWidget#workspace {background:#142137;}
+QTabWidget#workspace::tab-bar {alignment:left;}
+QTabWidget#workspace::pane {border-top:1px solid #142137;}
+QTabBar#sections::tab {padding:12px 20px; background:#142137; color:#c8d3e2; font-weight:600; border-bottom:3px solid #142137;}
+QTabBar#sections::tab:selected {background:#253954; color:white; border-bottom-color:#79a6ff;}
+QTabBar#sections::tab:hover {background:#304668;}
+QLabel#brand {background:#142137; color:white; font-size:18px; font-weight:bold; padding:0 24px;}
+QTabBar#documents::tab {background:#e5eaf1; padding:7px 12px; color:#59687c;}
+QTabBar#documents::tab:selected {color:#234dc0; background:white; border-top:2px solid #285be5;}
+QWidget#files {background:#e5eaf1;}
+QWidget#bar, QWidget#properties, QWidget#bottom {background:white;}
+QLabel#heading {font-weight:600; font-size:15px;}
+QLabel#secondary {color:#59687c; font-size:12px;}
+QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {background:white; border:1px solid #cfd7e2; padding:5px 8px; border-radius:4px; min-height:17px;}
+QPushButton:hover, QPushButton:checked, QListWidget::item:selected, QTableWidget::item:selected {background:#e9f0ff; color:#234dc0;}
+QPushButton:pressed {background:#cfdefa;}
+QPushButton:disabled {color:#8794a7; background:#eef1f6;}
+QPushButton#primary:enabled {background:#285be5; color:white; border-color:#285be5; font-weight:600;}
+QPushButton#primary:hover {background:#1947bb;}
+QPushButton#danger {color:#b0393e;}
+QListWidget, QTableWidget, QTextEdit {background:white; border:1px solid #dae1eb; alternate-background-color:#f6f8fc; selection-color:#234dc0; selection-background-color:#e9f0ff;}
+QListWidget::item {padding:3px;}
+QHeaderView::section {background:#e9eef5; padding:7px; border:0; color:#43536a; font-weight:600;}
+QGroupBox {background:white; border:1px solid #d7dee7; margin-top:12px; padding-top:12px;}
+QGroupBox::title {subcontrol-origin:margin; left:12px; font-weight:600;}
+QGraphicsView {border:none;}
+QMenu {background:white; border:1px solid #ccd6e2;}
+QMenu::item {padding:7px 22px;}
+QMenu::item:selected {background:#e9f0ff;}
+QStatusBar {background:#edf1f7;}
+QStatusBar::item {border:0;}
+"""
+
+
 def apply_theme(app: QApplication, dark: bool):
-    if dark:
-        app.setStyle("Fusion")
-        app.setStyleSheet(DARK_QSS)
-    else:
-        app.setStyleSheet("")
+    app.setStyle("Fusion")
+    app.setStyleSheet(DARK_QSS + """
+        QTabBar#sections::tab {padding:12px 20px;}
+        QLabel#brand {font-size:18px;font-weight:bold;padding:0 24px;}
+        QPushButton#primary:enabled {background:#285be5;color:white;}
+        """ if dark else PRO_QSS)
 
 
 def build_plan(files, template, pattern, repl, prefix, suffix, case, tr, start):
@@ -737,6 +775,12 @@ def detach(page, ref):
 
 
 class ImageItem(QGraphicsPixmapItem):
+    def itemChange(self, change, value):
+        owner = getattr(self, "owner", None)
+        if owner and change == QGraphicsItem.ItemPositionHasChanged:
+            owner.status()
+        return super().itemChange(change,value)
+
     def __init__(self, pm):
         super().__init__(pm)
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable)
@@ -920,48 +964,69 @@ class EditorTab(QWidget):
         self._protected = False
 
         root = QVBoxLayout(self)
-        r1 = QHBoxLayout()
-        for text, slot in (("📂 Открыть", self.open_pdf), ("💾 Сохранить", self.save),
-                           ("Сохранить как…", self.save_as), ("➕ Объединить", self.merge),
-                           ("✂ Разрезать", self.split), ("Извлечь страницы", self.extract),
-                           ("↶ Отменить", self.do_undo), ("↷ Повторить", self.do_redo)):
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            r1.addWidget(b)
-        r1.addStretch()
-        root.addLayout(r1)
+        root.setContentsMargins(0,0,0,0)
+        root.setSpacing(0)
 
-        r2 = QHBoxLayout()
-        for text, slot in (("⟲", lambda: self.rotate(-90)), ("⟳", lambda: self.rotate(90)),
-                           ("🗑 Удалить страницу", self.del_page),
-                           ("−", lambda: self.zoom_by(-1)), ("+", lambda: self.zoom_by(1))):
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            r2.addWidget(b)
-        self.info = PageInfo()
-        r2.addWidget(self.info, 1)
-        root.addLayout(r2)
+        def strip(name):
+            widget = QWidget()
+            widget.setObjectName(name)
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(12,5,12,5)
+            row.setSpacing(6)
+            root.addWidget(widget)
+            return row
 
-        r3 = QHBoxLayout()
-        b = QPushButton("🖼 Картинка…")
-        b.clicked.connect(self.pick_image)
-        r3.addWidget(b)
-        b.setText("Вставить картинку…")
-        self.tbtn = QPushButton("🅰 Текст (клик по странице)")
+        def command(row, label, slot, name=""):
+            b = QPushButton(label)
+            b.setObjectName(name)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+            return b
+
+        files = strip("files")
+        command(files,"Открыть…",lambda: self.open_pdf())
+        self.documents = QTabBar()
+        self.documents.setObjectName("documents")
+        self.documents.setExpanding(False)
+        self.documents.setElideMode(Qt.ElideMiddle)
+        self.documents.setUsesScrollButtons(True)
+        self.documents.setTabsClosable(True)
+        self.documents.currentChanged.connect(self.switch_document)
+        self.documents.tabCloseRequested.connect(self.close_document)
+        files.addWidget(self.documents,1)
+        self.changes = QLabel()
+        files.addWidget(self.changes)
+
+        bar = strip("bar")
+        command(bar,"↶",self.do_undo).setToolTip("Отменить • Ctrl+Z")
+        command(bar,"↷",self.do_redo).setToolTip("Повторить • Ctrl+Y")
+        self.tbtn = QPushButton("Текст")
         self.tbtn.setCheckable(True)
+        self.tbtn.setToolTip("Выберите инструмент и щёлкните на странице")
         self.tbtn.toggled.connect(self.set_text_mode)
-        r3.addWidget(self.tbtn)
-        self.font_btn = QPushButton("Изменить текст и шрифт…")
-        self.font_btn.setToolTip("Изменить выбранную надпись двойным щелчком")
-        self.font_btn.clicked.connect(self.edit_text)
+        bar.addWidget(self.tbtn)
+        command(bar,"Картинка…",self.pick_image)
+        self.font_btn = command(bar,"Шрифт…",self.edit_text)
         self.font_btn.hide()
-        r3.addWidget(self.font_btn)
-        r3.addWidget(QLabel("Углы — размер   •   Зелёный круг — поворот"))
-        r3.addStretch()
-        root.addLayout(r3)
+        pages = QPushButton("Страницы")
+        menu = QMenu(pages)
+        for label, slot in (("Повернуть влево",lambda: self.rotate(-90)),
+                            ("Повернуть вправо",lambda: self.rotate(90)),
+                            ("Извлечь страницы",self.extract),("Разрезать PDF",self.split),
+                            ("Удалить страницу", self.del_page)):
+            menu.addAction(label, slot)
+        pages.setMenu(menu)
+        bar.addWidget(pages)
+        command(bar,"Объединить",self.merge)
+        bar.addStretch()
+        command(bar,"Сохранить как…",self.save_as)
+        command(bar,"Сохранить",self.save,"primary")
         self.image_bar = QWidget()
-        controls = QHBoxLayout(self.image_bar)
-        controls.setContentsMargins(0, 0, 0, 0)
+        self.image_bar.setObjectName("properties")
+        controls = self.controls = QBoxLayout(QBoxLayout.TopToBottom,self.image_bar)
+        self.section = QLabel("Свойства")
+        self.section.setObjectName("heading")
+        controls.addWidget(self.section)
         self.iw, self.ih = QDoubleSpinBox(), QDoubleSpinBox()
         for title, spin in (("Ширина", self.iw), ("Высота", self.ih)):
             controls.addWidget(QLabel(title))
@@ -983,13 +1048,32 @@ class EditorTab(QWidget):
             button = QPushButton(text)
             button.clicked.connect(slot)
             controls.addWidget(button)
+            if text == "Применить":
+                button.setObjectName("primary")
+            elif text == "Удалить объект":
+                button.setObjectName("danger")
+        self.help_text = QLabel("Тяните за угол для изменения размера. Зелёная точка поворачивает объект.")
+        self.help_text.setWordWrap(True)
+        self.help_text.setObjectName("secondary")
+        controls.addWidget(self.help_text)
         controls.addStretch()
-        root.addWidget(self.image_bar)
         self.image_bar.hide()
 
         self.thumbs = QListWidget()
         self.thumbs.setIconSize(QSize(86, 116))
-        self.thumbs.setFixedWidth(136)
+        self.thumbs.setFixedWidth(154)
+        self.thumbs.setViewMode(QListWidget.ListMode)
+        from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
+        class ThumbnailDelegate(QStyledItemDelegate):
+            def initStyleOption(self, option, index):
+                super().initStyleOption(option,index)
+                option.decorationPosition = QStyleOptionViewItem.Top
+                option.decorationAlignment = Qt.AlignCenter
+                option.displayAlignment = Qt.AlignCenter
+        self.thumbs.setItemDelegate(ThumbnailDelegate(self.thumbs))
+        self.thumbs.setFlow(QListWidget.TopToBottom)
+        self.thumbs.setWrapping(False)
+        self.thumbs.setSpacing(4)
         self.thumbs.setUniformItemSizes(True)
         self.thumbs.setVerticalScrollMode(QAbstractItemView.ScrollPerItem)
         self.thumbs.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1000,24 +1084,153 @@ class EditorTab(QWidget):
         self.view = PageView(self.scene)
         self.view.owner = self
         self.view.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
-        self.view.setBackgroundBrush(QColor("#858b94"))
+        self.view.setBackgroundBrush(QColor("#cdd5df"))
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
         self.view.width_spin, self.view.height_spin, self.view.turn = self.iw, self.ih, self.angle
         self.view.free_size = lambda: not self.lock_ratio.isChecked()
         self.view.clicked.connect(self.canvas_click)
         self.view.zoom_delta.connect(self.zoom_by)
-        sp = QSplitter()
-        sp.addWidget(self.thumbs)
-        sp.addWidget(self.view)
-        sp.setSizes([120, 1100])
-        root.addWidget(sp, 1)
+        self.work = QHBoxLayout()
+        self.work.setSpacing(0)
+        self.work.addWidget(self.thumbs)
+        self.work.addWidget(self.view,1)
+        self.work.addWidget(self.image_bar)
+        root.addLayout(self.work,1)
+        bottom = strip("bottom")
+        self.page_toggle = command(bottom,"Миниатюры",self.toggle_pages)
+        self.page_toggle.setCheckable(True)
+        self.page_toggle.setChecked(True)
+        command(bottom,"‹",lambda: self.step_page(-1)).setToolTip("Предыдущая страница")
+        command(bottom,"›",lambda: self.step_page(1)).setToolTip("Следующая страница")
+        self.info = PageInfo()
+        bottom.addWidget(self.info,1)
+        command(bottom,"−",lambda: self.zoom_by(-1))
+        command(bottom,"+",lambda: self.zoom_by(1))
+        command(bottom,"По ширине",self.fit_width)
+        self.compact = None
+        self.view.setBackgroundBrush(QColor("#cdd5df"))
+        self.placeholder = QLabel("Откройте PDF или перетащите его сюда", self.view.viewport())
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.placeholder.setObjectName("heading")
+        self.placeholder.setStyleSheet("color:#43536a")
+        self.page_positions = {}
 
         QShortcut(QKeySequence("Esc"), self, self.cancel_object)
         QShortcut(QKeySequence.Save, self, self.save)
         QShortcut(QKeySequence.Undo, self, self.do_undo)
         QShortcut(QKeySequence.Redo, self, self.do_redo)
         QShortcut(QKeySequence.Open, self, lambda: self.open_pdf())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.placeholder.setGeometry(self.view.viewport().rect())
+        compact = self.width() < 1180 or self.height() < 505
+        if self.compact == compact:
+            return
+        self.compact = compact
+        self.page_toggle.setChecked(not compact)
+        self.toggle_pages(not compact)
+        self.section.setVisible(not compact)
+        self.help_text.setVisible(not compact)
+        self.controls.setDirection(QBoxLayout.LeftToRight if compact else QBoxLayout.TopToBottom)
+        self.controls.setContentsMargins(*((8,5,8,5) if compact else (16,18,16,16)))
+        self.image_bar.setMaximumWidth(16777215 if compact else 250)
+        self.image_bar.setMinimumWidth(0 if compact else 250)
+        if compact:
+            self.layout().insertWidget(2,self.image_bar)
+        else:
+            self.work.addWidget(self.image_bar)
+        self.image_bar.setVisible(self.staged is not None)
+
+    def toggle_pages(self, enabled):
+        self.thumbs.setVisible(enabled)
+        if enabled:
+            self._schedule_thumbs()
+        else:
+            self._thumb_timer.stop()
+        QTimer.singleShot(0, self.center_hint)
+
+    def center_hint(self):
+        self.placeholder.setGeometry(self.view.viewport().rect())
+
+    def step_page(self, delta):
+        row = self.thumbs.currentRow()+delta
+        if 0 <= row < self.thumbs.count():
+            self.thumbs.setCurrentRow(row)
+
+    def fit_width(self):
+        if self.doc:
+            width = self.doc[self.thumbs.currentRow()].rect.width
+            self.set_zoom((self.view.viewport().width()-36)/max(1,width))
+
+    def status(self):
+        self.changes.setText("●  Есть изменения" if self.doc and
+                             (self._revision is not self._saved or self.pending()) else "")
+        self.placeholder.setVisible(self.doc is None)
+
+    def track_document(self, path, activate=True):
+        bar = self.documents
+        previous = bar.blockSignals(True)
+        try:
+            index = next((i for i in range(bar.count()) if bar.tabData(i)==path), -1)
+            if index < 0:
+                index = bar.addTab(path.name.replace("&","&&"))
+                bar.setTabData(index,path)
+                bar.setTabToolTip(index,str(path))
+            if activate:
+                bar.setCurrentIndex(index)
+        finally:
+            bar.blockSignals(previous)
+        self.status()
+
+    def rename_paths(self, mapping):
+        by_path = {Path(old).absolute(): Path(new) for old,new in mapping.items()}
+        def renamed(path):
+            return by_path.get(path.absolute(),path) if path else path
+        bar = self.documents
+        for index in range(bar.count()):
+            path = renamed(bar.tabData(index))
+            bar.setTabData(index,path)
+            bar.setTabText(index,path.name.replace("&","&&"))
+            bar.setTabToolTip(index,str(path))
+        self.page_positions = {renamed(p):n for p,n in self.page_positions.items()}
+        if self.path != renamed(self.path):
+            self.path = renamed(self.path)
+            self._full_save = True
+            self.info.setText(self.path.name)
+
+    def switch_document(self, index):
+        path = self.documents.tabData(index)
+        if path and path != self.path:
+            self.open_pdf(path)
+            if self.path:
+                self.track_document(self.path)
+
+    def close_document(self, index):
+        bar = self.documents
+        path = bar.tabData(index)
+        if path == self.path:
+            if not self.confirm_close():
+                return
+            if self.path != path:
+                return
+            if bar.count()>1:
+                target = bar.tabData(index-1 if index else 1)
+                self.open_pdf(target, confirmed=True)
+                if self.path != target:
+                    return
+            else:
+                self.doc.close()
+                self.doc = self.path = None
+                self.undo_stack.clear()
+                self.redo_stack.clear()
+                self.refresh()
+                self.show_page(-1)
+                self.status()
+        self.page_positions.pop(path,None)
+        bar.removeTab(index)
 
     def _select_page(self, row):
         if self._sync:
@@ -1084,6 +1297,7 @@ class EditorTab(QWidget):
                     return
         try:
             if self.doc:
+                self.page_positions[self.path] = max(0,self.thumbs.currentRow())
                 self.doc.close()
             self.drop_staged()
             self.scene.clear()
@@ -1095,7 +1309,8 @@ class EditorTab(QWidget):
             self.doc, self.path = doc, Path(path)
             self._full_save = False
             self._protected = bool(doc.needs_pass)
-            self.refresh()
+            self.refresh(self.page_positions.get(self.path,0))
+            self.track_document(self.path)
         except Exception as e:
             try:
                 doc.close()
@@ -1136,7 +1351,7 @@ class EditorTab(QWidget):
         count = len(self.doc) if self.doc is not None else 0
         for i in range(count):
             item = QListWidgetItem(str(i + 1))
-            item.setSizeHint(QSize(112, 116))
+            item.setSizeHint(QSize(128, 145))
             self.thumbs.addItem(item)
         if count:
             self.thumbs.setCurrentRow(min(max(0, keep), count - 1))
@@ -1154,7 +1369,7 @@ class EditorTab(QWidget):
         super().hideEvent(event)
 
     def _schedule_thumbs(self):
-        if self._pending_thumbs and self.isVisible() and self.isEnabled():
+        if self._pending_thumbs and not self.thumbs.isHidden() and self.isVisible() and self.isEnabled():
             self._thumb_timer.start(1)
 
     def fill_thumbs(self):
@@ -1209,6 +1424,7 @@ class EditorTab(QWidget):
                 pass
 
             self._revision = object()
+            self.status()
 
     def do_undo(self):
         if self.staged:
@@ -1233,6 +1449,7 @@ class EditorTab(QWidget):
         old_doc = self.doc
         self.doc = new_doc
         self._revision = revision
+        self.status()
         try:
             old_doc.close()
         except Exception:
@@ -1261,6 +1478,7 @@ class EditorTab(QWidget):
         old_doc = self.doc
         self.doc = new_doc
         self._revision = revision
+        self.status()
         try:
             old_doc.close()
         except Exception:
@@ -1454,7 +1672,11 @@ class EditorTab(QWidget):
         self.staged = ImageItem(pm)
         self.scene.addItem(self.staged)
         self.thumbs.setDragEnabled(False)
+        self.section.setText("Надпись" if style else "Изображение")
         self.image_bar.show()
+        self.staged.setFlag(QGraphicsItem.ItemSendsGeometryChanges,True)
+        self.staged.owner = self
+        self.status()
         self.angle.setValue(0)
         self.lock_ratio.setChecked(True)
         page = self.doc[self.staged_row]
@@ -1487,15 +1709,18 @@ class EditorTab(QWidget):
         self.staged.setTransform(QTransform().rotate(self.angle.value()).scale(
             w/pm.width(), h/pm.height()))
         self.staged.setPos(center)
+        self.status()
         self.view.viewport().update()
 
     def drop_staged(self):
         self.view.gesture = None
         if self.staged:
+            self.staged.owner = None
             self.scene.removeItem(self.staged)
             self.staged = self.staged_orig = self.image_data = None
             self.thumbs.setDragEnabled(True)
             self.image_bar.hide()
+            self.status()
             self.info.setText("Картинка убрана")
             self.edit_ref = self.style = self.initial = None
             self.font_btn.hide()
@@ -1568,6 +1793,7 @@ class EditorTab(QWidget):
             self.angle.setValue(angle)
             self.staged.setPos(center*self.zoom)
             self.initial = self.state()
+            self.status()
             return False
         return False
 
@@ -1648,9 +1874,13 @@ class EditorTab(QWidget):
         self.iw.setValue(pm.width()/3/MM)
         self.resize_staged()
         self.staged.setPos(center)
+        self.status()
 
     def zoom_by(self, d):
-        zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
+        self.set_zoom(self.zoom * (1.25 if d > 0 else 0.8))
+
+    def set_zoom(self, value):
+        zoom = min(6.0, max(0.3,value))
         if zoom == self.zoom:
             return
         item = self.staged
@@ -1683,6 +1913,7 @@ class EditorTab(QWidget):
                     and self.doc.can_save_incrementally()):
                 self.doc.saveIncr()
                 self._saved = self._revision
+                self.status()
                 msg, box = str(self.path), QMessageBox.information
             else:
                 self.save_as()
@@ -1777,6 +2008,7 @@ class EditorTab(QWidget):
         self.doc = new_doc
         self._saved = self._revision
         self.path, self.undo_stack, self.redo_stack = target, [], []
+        self.track_document(target)
         self._full_save = self._protected = False
         self.refresh(self.thumbs.currentRow())
         with FileDialogGuard():
@@ -1799,7 +2031,8 @@ class RenameTab(QWidget):
             bar.addWidget(b)
         bar.addStretch()
         root.addLayout(bar)
-        g = QGroupBox("Правила (порядок: regex → шаблон → префикс/суффикс → регистр → транслит)")
+        g = QGroupBox("Переименование")
+        g.setFixedWidth(330)
         f = QFormLayout(g)
         self.tpl = QLineEdit("{name}")
         self.pat = QLineEdit()
@@ -1820,19 +2053,28 @@ class RenameTab(QWidget):
         f.addRow("Регистр:", self.case)
         f.addRow("Старт нумерации:", self.start)
         f.addRow("", self.tr)
-        f.addRow(QLabel("Поля: {name} {i:03} {date} {exif_date} {pages} {title} {head} {parent} {ext}"))
-        root.addWidget(g)
+        hints = QLabel("Поля шаблона\n{name}  {i:03}  {date}  {exif_date}\n{pages}  {title}  {head}  {parent}  {ext}")
+        hints.setObjectName("secondary")
+        f.addRow(hints)
+        body = QHBoxLayout()
+        listing = QVBoxLayout()
+        body.addLayout(listing,1)
+        body.addWidget(g)
+        root.addLayout(body,1)
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("🔍 Фильтр по имени...")
         self.filter_edit.textChanged.connect(self._apply_filter)
-        root.addWidget(self.filter_edit)
+        listing.addWidget(self.filter_edit)
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Было", "Станет", "Размер"])
+        self.table.setHorizontalHeaderLabels(["Исходное имя", "Новое имя", "Размер"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        root.addWidget(self.table, 1)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        listing.addWidget(self.table,1)
         b2 = QHBoxLayout()
         for t, s in (("🔄 Превью", self.preview), ("✔ Переименовать", self.apply),
                      ("↩ Откатить по логу", self.undo)):
@@ -1962,6 +2204,8 @@ class RenameTab(QWidget):
             return QMessageBox.critical(self, "Ошибка", str(e))
         mapping = dict(self.plan)
         self.files = [mapping.get(p, p) for p in self.files]
+        if isinstance(self.window(), Main):
+            self.window().editor.rename_paths(mapping)
         self.preview()
         QMessageBox.information(self, "Готово",
                                 f"Переименовано: {len(mapping)}\nЛог отката: {log}")
@@ -2368,7 +2612,8 @@ class StampTab(QWidget):
         pr = QHBoxLayout()
         pr.addWidget(QLabel("Шаблон:"))
         self.preset_combo = QComboBox()
-        self.preset_combo.setMinimumWidth(220)
+        self.preset_combo.setMinimumWidth(108)
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.preset_combo.currentTextChanged.connect(self.on_preset_selected)
         pr.addWidget(self.preset_combo)
         b = QPushButton("💾 Сохранить как…")
@@ -2451,7 +2696,7 @@ class StampTab(QWidget):
         self.view = PageView(self.scene)
         self.view.owner = self
         self.view.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
-        self.view.setBackgroundBrush(QColor("#858b94"))
+        self.view.setBackgroundBrush(QColor("#cdd5df"))
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.NoDrag)
         self.view.width_spin, self.view.height_spin, self.view.turn = self.sw, self.sh, self.stamp_angle
@@ -2510,7 +2755,7 @@ class StampTab(QWidget):
         root.addLayout(pb_row)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFixedHeight(120)
+        self.log.setFixedHeight(80)
         self.log.document().setMaximumBlockCount(5000)
         root.addWidget(self.log)
         for key, delta in (("Left", -1), ("Right", 1)):
@@ -2882,7 +3127,10 @@ class StampTab(QWidget):
         self.render_page()
 
     def zoom_by(self, d: int):
-        zoom = min(6.0, max(0.3, self.zoom * (1.25 if d > 0 else 0.8)))
+        self.set_zoom(self.zoom * (1.25 if d > 0 else 0.8))
+
+    def set_zoom(self, value):
+        zoom = min(6.0, max(0.3,value))
         if zoom == self.zoom:
             return
         self.fit_sheet = False
@@ -3148,7 +3396,7 @@ class BatchTab(QWidget):
         root.addLayout(pb_row)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFixedHeight(120)
+        self.log.setFixedHeight(80)
         self.log.document().setMaximumBlockCount(5000)
         root.addWidget(self.log)
 
@@ -3625,10 +3873,18 @@ class BatchTab(QWidget):
         self.eta_label.setText(msg if ok else "Ошибка")
 
 
+class WorkspaceTabs(QTabWidget):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.fillRect(0,0,self.width(),self.tabBar().height(),QColor("#142137"))
+        painter.end()
+
+
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MiniAcro — редактор PDF")
+        self.setWindowTitle("MiniAcro Pro — редактор PDF")
         available = self.screen().availableGeometry().size()
         self.resize(QSize(1300, 860).boundedTo(available - QSize(24, 60)))
         self.setAcceptDrops(True)
@@ -3637,12 +3893,26 @@ class Main(QMainWindow):
         self.convert = ConvertTab()
         self.stamp = StampTab()
         self.batch = BatchTab()
-        tabs = QTabWidget()
-        tabs.addTab(self.editor, "📄 Редактор PDF")
+        tabs = WorkspaceTabs()
+        tabs.setObjectName("workspace")
+        tabs.tabBar().setObjectName("sections")
+        brand = QLabel("MiniAcro")
+        brand.setObjectName("brand")
+        tabs.setCornerWidget(brand, Qt.TopLeftCorner)
+        brand.setFixedHeight(43)
+        brand.setAlignment(Qt.AlignCenter)
+
+        tabs.addTab(self.editor, "Редактор PDF")
         self.tools = QWidget()
         layout = QVBoxLayout(self.tools)
         self.operation = self.batch.mode
-        layout.addWidget(self.operation)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("Операция"))
+        header.addWidget(self.operation)
+        header.addStretch()
+        self.queue_size = QLabel()
+        header.addWidget(self.queue_size)
+        layout.addLayout(header)
         self.operation.setItemText(3, "Вставить картинку / водяной знак")
         self.operation.addItem("Переименовать файлы")
         self.panels = QStackedWidget()
@@ -3650,6 +3920,11 @@ class Main(QMainWindow):
             self.panels.addWidget(panel)
         layout.addWidget(self.panels)
         self.operation.currentIndexChanged.connect(self.change_operation)
+        for listing in (self.batch.list, self.stamp.file_list, self.rename.table):
+            model = listing.model()
+            for signal in (model.rowsInserted, model.rowsRemoved, model.modelReset):
+                signal.connect(self.update_count)
+        self.update_count()
         tabs.addTab(self.tools, "Пакетные операции")
         tabs.addTab(self.convert, "PDF ⇄ Word")
         self.setCentralWidget(tabs)
@@ -3692,7 +3967,9 @@ class Main(QMainWindow):
             "⏹ Стоп": "Остановить обработку после текущего файла или группы",
         }
         for button in self.findChildren(QPushButton):
-            button.setToolTip(tips.get(button.text(), button.text().strip("…")))
+            button.setToolTip(tips.get(button.text(), button.toolTip() or button.text().strip("…")))
+            if button.text() in ("✔ Переименовать","▶ ЗАПУСТИТЬ","Вставить во все PDF"):
+                button.setObjectName("primary")
         for spin, hint in zip((self.stamp.sx, self.stamp.sy, self.stamp.sw, self.stamp.sh),
                               ("Центр по горизонтали", "Центр по вертикали", "Ширина", "Высота")):
             spin.setToolTip(hint + " в долях листа. Например, 0,50 означает половину.")
@@ -3702,17 +3979,43 @@ class Main(QMainWindow):
         self.dark_cb.toggled.connect(self.toggle_theme)
         self.statusBar().addPermanentWidget(self.dark_cb)
         self.statusBar().showMessage(
-            "Перетащи файлы в окно • Ctrl+колесо — зум • F5 — запуск • "
-            "Delete — убрать из списка • Ctrl+Shift+O — добавить файлы")
+            "Ctrl+O   Открыть     •     Ctrl+S   Сохранить     •     Ctrl+колесо   Масштаб     •     F5   Запустить")
         QShortcut(QKeySequence("F5"), self, self._run_current)
         QShortcut(QKeySequence("Delete"), self, self._delete_selected)
         QShortcut(QKeySequence("Ctrl+Shift+O"), self, self._add_files_current)
         app = QApplication.instance()
-        if app and self.dark_cb.isChecked():
-            apply_theme(app, True)
+        if app:
+            apply_theme(app,self.dark_cb.isChecked())
+
+    def update_count(self, *_):
+        panel = self.panels.currentWidget()
+        count = len(panel.files)
+        if getattr(self, "_last_count", None) != count:
+            self.queue_size.setText(f"Файлов в очереди: {count}   •   PDF общие для всех операций")
+            self._last_count = count
 
     def change_operation(self, index):
-        self.panels.setCurrentWidget({3:self.stamp, 10:self.rename}.get(index,self.batch))
+        previous = self.panels.currentWidget()
+        panel = {3:self.stamp, 10:self.rename}.get(index,self.batch)
+        if previous is panel:
+            return
+        pdfs = [f for f in previous.files if f.suffix.lower() in PDF_EXT]
+        if previous is self.stamp and previous.doc:
+            previous.doc.close()
+            previous.doc = previous.cur_path = None
+            previous.scene.clear()
+        if panel is self.rename:
+            others = [f for f in panel.files if f.suffix.lower() not in PDF_EXT]
+            panel.files = pdfs + others
+            panel.preview()
+        else:
+            panel.files = pdfs
+            if panel is self.stamp:
+                panel._reload_list()
+            else:
+                panel.reload()
+        self.panels.setCurrentWidget(panel)
+        self.update_count()
 
     def action_index(self):
         if self.tabs.currentWidget() is self.tools:
@@ -3878,6 +4181,9 @@ class Main(QMainWindow):
             pdfs = [p for p in files if p.suffix.lower() == ".pdf"]
             if pdfs:
                 self.editor.open_pdf(str(pdfs[0]))
+                if self.editor.path == pdfs[0]:
+                    for path in pdfs[1:]:
+                        self.editor.track_document(path,False)
         elif i == 1:
             self.rename.add_paths(files)
         elif i == 2:
@@ -4212,6 +4518,48 @@ def selftest() -> int:
                     tab.doc.close()
                 tab.close()
 
+    def t_workspace():
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            paths = [Path(td)/name for name in ("А.pdf","Б.pdf")]
+            with fitz.open() as pdf:
+                pdf.new_page()
+                pdf.new_page()
+                for path in paths:
+                    pdf.save(str(path))
+            win = Main()
+            ed = win.editor
+            try:
+                ed.open_pdf(paths[0])
+                ed.step_page(1)
+                ed.open_pdf(paths[1])
+                ed.rotate(90)
+                with patch.object(ed, "confirm_close", return_value=False):
+                    ed.documents.setCurrentIndex(0)
+                assert ed.path==paths[1] and ed.documents.currentIndex()==1
+                with patch.object(QMessageBox,"information"):
+                    ed.save()
+                ed.documents.setCurrentIndex(0)
+                assert ed.thumbs.currentRow()==1 and ed.path==paths[0]
+                ed.close_document(0)
+                assert ed.path==paths[1] and ed.doc[0].rotation==90
+                ed.close_document(0)
+                assert ed.doc is None and not ed.documents.count()
+                win.batch.add_paths(paths)
+                win.operation.setCurrentIndex(10)
+                assert win.rename.files==paths
+                win.operation.setCurrentIndex(3)
+                assert win.stamp.files==paths
+                win.stamp.clear()
+                win.operation.setCurrentIndex(6)
+                assert not win.batch.files
+            finally:
+                for panel in (ed,win.stamp):
+                    if panel.doc:
+                        panel.doc.close()
+                        panel.doc=None
+                win.close()
+
     def t_failed_save():
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "report.pdf"
@@ -4240,6 +4588,7 @@ def selftest() -> int:
 
     check("Обмен имён и откат", t_rename_swap)
     check("Сбой в середине переименования", t_rename_failure)
+    check("Вкладки документов и общая очередь PDF", t_workspace)
     check("Мышь и повторное сохранение двух PDF", t_reopen)
     check("Редактирование надписи после сохранения", t_layers)
     check("Сохранение исходного файла при сбое", t_failed_save)

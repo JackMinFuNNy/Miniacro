@@ -385,7 +385,11 @@ def image_checks(app, win, root):
     win.tabs.setCurrentWidget(win.tools)
     win.operation.setCurrentIndex(3)
     app.processEvents()
+    # The previous compression job and this test use the same PDF queue.
+    assert len(s.files) == FILES and set(s.files) == set(win.batch.files)
+    s.clear()
     s.add_paths(files[1:])
+    assert s.files == files[1:]
     s.stamp_angle.setValue(30)
     s.pages_choice.setCurrentIndex(2)
     s.sw.setValue(0.25)

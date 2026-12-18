@@ -1,34 +1,256 @@
-name: Python Package using Conda
-
-on: [push]
-
+name: MiniAcro Windows 96152c9
+on:
+  push:
+    branches: [test/windows-96152c9]
+permissions:
+  contents: read
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
-    strategy:
-      max-parallel: 5
-
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python 3.10
-      uses: actions/setup-python@v3
-      with:
-        python-version: '3.10'
-    - name: Add conda to system path
-      run: |
-        # $CONDA is an environment variable pointing to the root of the miniconda directory
-        echo $CONDA/bin >> $GITHUB_PATH
-    - name: Install dependencies
-      run: |
-        conda env update --file environment.yml --name base
-    - name: Lint with flake8
-      run: |
-        conda install flake8
-        # stop the build if there are Python syntax errors or undefined names
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
-    - name: Test with pytest
-      run: |
-        conda install pytest
-        pytest
+      - uses: actions/checkout@v5
+        with:
+          ref: 96152c93e8ca0e7b45704c6d40cb794c982df3c6
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check Windows and exact source
+        shell: python
+        run: |
+          import sys, platform, hashlib, pathlib
+          print(platform.platform(), sys.version)
+          data = pathlib.Path('Miniacro.py').read_bytes().replace(b'\r\n', b'\n')
+          print(hashlib.sha256(data).hexdigest())
+          assert sys.platform == 'win32'
+          assert hashlib.sha256(data).hexdigest() == '2a9ba559e127572f8b78f10040475ae82560aaa92d107bac703db12b60f0c3d0'
+      - name: Install project requirements and Pillow
+        run: python -m pip install -r requirements.txt Pillow
+      - name: Run MiniAcro selftest
+        run: python Miniacro.py --selftest
+      - name: Native GUI, PDF operations and Windows file locks
+        if: success() || failure()
+        shell: python
+        run: |
+          import sys
+          sys.path.insert(0, '.')
+          import os
+          import sys,platform
+          print(platform.platform(),sys.version)
+          import Miniacro as m
+          from Miniacro import *
+          from PIL import Image,ImageDraw
+          from docx import Document
+          from unittest.mock import patch
+          import traceback
+          app=QApplication([])
+          class Box:
+           Yes=1
+           No=0
+           def question(self,*args): return 1
+           def warning(self,*args): print('WARN',args[1:])
+           def information(self,*args): print('INFO',args[1:])
+           def critical(self,*args): print('ERROR',args[1:])
+          m.QMessageBox=Box()
+          win=Main()
+          win.show()
+          app.processEvents()
+          print('Qt backend:',app.platformName())
+          assert app.platformName()=='windows' and win.isVisible() and win.tabs.count()==5
+          assert not win.grab().isNull()
+          print('PASS: native Windows GUI and five tabs')
+          def run(tab,func=None,fail=False):
+           win.tabs.setCurrentWidget(tab)
+           app.processEvents()
+           prev=tab.worker
+           (func or tab.start)()
+           assert tab.worker and tab.worker!=prev
+           assert tab.worker.wait(180000)
+           for i in range(5):app.processEvents()
+           print(tab.log.toPlainText())
+           assert tab.eta_label.text()==("Ошибка" if fail else "Готово")
+           assert all(win.tabs.isTabEnabled(i) for i in range(5))
+          errors=[]
+          with tempfile.TemporaryDirectory() as td:
+           d=Path(td)
+           a=d/'Тест  документ.pdf'
+           with fitz.open() as pdf:
+            for rot in range(0,360,90):
+             page=pdf.new_page(width=400,height=600)
+             page.insert_text((100,90),'ORIGINAL')
+             page.set_cropbox(fitz.Rect(10,20,390,590))
+             page.set_rotation(rot)
+            pdf.save(str(a))
+           b=d/'Пример.pdf'
+           shutil.copy(a,b)
+           img=Image.new('RGB',(100,50),'red')
+           ImageDraw.Draw(img).rectangle((50,0,100,50),fill='blue')
+           logo=d/'img.png';img.save(logo)
+           tab=win.batch
+           tab.add_paths([a,b])
+           tab.wmi_path.setText(str(logo))
+           tab.wm_text.setText('ПРОБА')
+           tab.e_pw.setText('password')
+           tab.e_pw2.setText('password')
+           tab.meta_title.setText('Пример')
+           tab.c_top.setValue(5);tab.c_left.setValue(10)
+           tab.b_prefix.setText('АБ')
+           tab.ex_dpi.setValue(72)
+           for op in [0,1,2,3,4,5,6,7,8,9,7,8]:
+            try:
+             folder=d/str(op)
+             if folder.exists():
+              folder=d/('alt'+str(op))
+              tab.ex_fmt.setCurrentIndex(1);tab.txt_join.setCurrentIndex(1)
+             tab.mode.setCurrentIndex(op)
+             tab.out_edit.setText(str(folder))
+             run(tab)
+             if op==0:
+              with fitz.open(str(next(folder.glob('*.pdf')))) as pdf: assert len(pdf)==8
+             elif op==7:
+              assert len(list(folder.iterdir()))==8
+              for f in folder.iterdir():Image.open(f).verify()
+             elif op==8:
+              assert sum(f.read_text().count('ORIGINAL') for f in folder.iterdir())==8
+             else:
+              with fitz.open(str(folder/a.name)) as pdf:
+               if op==5:assert pdf.needs_pass and pdf.authenticate('password')
+               if op==9:assert pdf.metadata['title']=='Пример'
+               for i,p in enumerate(pdf):
+                if op==1:assert f'АБ{tab.files.index(a)*4+i+1:04}' in p.get_text(),p.get_text()
+                if op==2:assert 'ПРОБА' in p.get_text(),p.get_text()
+                if op==3:assert p.get_images()
+                if op==4:assert abs(p.rect.width-([380,570][i%2]-10*MM))<0.1 and abs(p.rect.height-([570,380][i%2]-5*MM))<0.1, p.rect
+             print('PASS: batch mode',op,folder.name)
+            except Exception:
+             errors.append(op); traceback.print_exc()
+           st=win.stamp
+           st.add_paths([a]);st.stamp_path=str(logo);st.stamp_ratio=.5
+           st.pos_cx=st.pos_cy=.5;st.pos_w=.3
+           st.out_edit.setText(str(d/'печать'))
+           run(st,st.apply_all)
+           with fitz.open(str(d/'печать'/a.name)) as pdf:
+            for p in pdf:
+             px=p.get_pixmap()
+             print('rotation',p.rotation,px.pixel(px.width//2-20,px.height//2),px.pixel(px.width//2+20,px.height//2))
+             assert px.pixel(px.width//2-20,px.height//2)[0]>200 and px.pixel(px.width//2+20,px.height//2)[0]<50
+           st.out_edit.setText(str(d))
+           run(st,st.apply_all)
+           st.clear()
+           with fitz.open(str(a)) as stamped:
+            assert all(page.get_images() for page in stamped)
+           print('PASS: overwrite open stamp preview and all rotations')
+           conv=win.convert
+           conv.mode.setCurrentIndex(0)
+           conv.add_paths([b])
+           conv.out.setText(str(d/'ворд'))
+           run(conv)
+           x=Document(d/'ворд'/'Пример.docx')
+           assert 'ORIGINAL' in x._element.xml
+           print('PASS: PDF to DOCX')
+           e=win.editor
+           win.tabs.setCurrentWidget(e)
+           e.open_pdf(str(a)); e.rbtn.setChecked(True)
+           for x,y in [(60,40),(200,100)]:e.canvas_click(QPointF(x*e.zoom,y*e.zoom))
+           assert not e.doc[0].get_text().strip()
+           e.do_undo();assert 'ORIGINAL' in e.doc[0].get_text()
+           e.do_redo(); e.save()
+           with fitz.open(str(a)) as pdf:assert not pdf[0].get_text().strip() and pdf.version_count==1
+           e.doc.close()
+           print('PASS: redaction and full rewrite')
+           orig=d/'Тестовый файл.PDF'
+           orig.write_bytes(b'old')
+           dest=d/'тестовый файл.pdf'
+           log=d/'case.csv'
+           apply_plan([(orig,dest)],log)
+           assert dest.name in os.listdir(d)
+           assert undo_log(log)==(1,0) and orig.name in os.listdir(d)
+           print('PASS: Windows case-only rename and undo')
+           locked=d/'locked.pdf'
+           locked.write_bytes(b'original')
+           with locked.open('rb') as handle:
+            try:
+             with output_file(locked) as tmp:
+              tmp.write_bytes(b'new')
+            except PermissionError:
+             assert handle.read()==b'original' and not tmp.exists()
+            else:
+             raise AssertionError('Expected Windows file lock')
+           print('PASS: preserve locked original')
+           win.close()
+          print('failures',errors)
+          assert not errors
+      - name: Install LibreOffice on Windows
+        if: success() || failure()
+        run: choco install libreoffice-fresh --no-progress -y
+      - name: Test Word document conversion with LibreOffice
+        if: success() || failure()
+        shell: python
+        run: |
+          import sys
+          sys.path.insert(0, '.')
+          import os
+          import sys,platform
+          print(platform.platform(),sys.version)
+          import Miniacro as m
+          from Miniacro import *
+          from PIL import Image,ImageDraw
+          from docx import Document
+          from unittest.mock import patch
+          import traceback
+          app=QApplication([])
+          class Box:
+           Yes=1
+           No=0
+           def question(self,*args): return 1
+           def warning(self,*args): print('WARN',args[1:])
+           def information(self,*args): print('INFO',args[1:])
+           def critical(self,*args): print('ERROR',args[1:])
+          m.QMessageBox=Box()
+          win=Main()
+          win.show()
+          app.processEvents()
+          print('Qt backend:',app.platformName())
+          assert app.platformName()=='windows' and win.isVisible() and win.tabs.count()==5
+          assert not win.grab().isNull()
+          print('PASS: native Windows GUI and five tabs')
+          def run(tab,func=None,fail=False):
+           win.tabs.setCurrentWidget(tab)
+           app.processEvents()
+           prev=tab.worker
+           (func or tab.start)()
+           assert tab.worker and tab.worker!=prev
+           assert tab.worker.wait(180000)
+           for i in range(5):app.processEvents()
+           print(tab.log.toPlainText())
+           assert tab.eta_label.text()==("Ошибка" if fail else "Готово")
+           assert all(win.tabs.isTabEnabled(i) for i in range(5))
+          errors=[]
+          with tempfile.TemporaryDirectory() as td:
+           d=Path(td)
+           conv=win.convert
+           test=d/'Проба  файла.docx'
+           doc=Document()
+           doc.add_paragraph('Тест документа')
+           doc.save(test)
+           conv.mode.setCurrentIndex(1);conv.add_paths([test])
+           conv.out.setText(str(d/'пдф'))
+           run(conv)
+           target=d/'пдф'/'Проба файла.pdf'
+           with fitz.open(str(target)) as pdf:assert 'Тест документа' in pdf[0].get_text()
+           before=target.read_bytes()
+           with patch('subprocess.run',return_value=subprocess.CompletedProcess([],1)):
+            run(conv,fail=True)
+           assert target.read_bytes()==before
+           conv.clear()
+           conv.mode.setCurrentIndex(0);conv.add_paths([target])
+           conv.out.setText(str(d/'ворд'))
+           run(conv)
+           x=Document(d/'ворд'/'Проба файла.docx')
+           assert 'Тест документа' in ' '.join(p.text for p in x.paragraphs)
+           win.close()
+           print('PASS: LibreOffice DOCX to PDF, simulated failure recovery and PDF to DOCX')

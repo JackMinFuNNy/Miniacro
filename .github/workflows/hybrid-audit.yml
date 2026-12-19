@@ -1,0 +1,59 @@
+name: Hybrid audit
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha || '5cf60a97ccb86b0f2801757699f9f4dc66a85fb0' }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Linux Qt runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest ruff==0.17.8
+      - name: Baseline selftest
+        working-directory: baseline
+        run: python Miniacro.py --selftest
+      - name: Candidate selftest
+        run: python Miniacro.py --selftest
+      - name: Pixel equivalence and logged exception tests
+        run: python -m pytest -q tests/test_native_render.py
+      - name: Targeted Ruff checks
+        run: python -m ruff check Miniacro.py --select S110,S112,E9,F63,F7,F82
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install semgrep==1.190.0
+      - run: semgrep scan --config p/python --metrics=off --disable-version-check --error Miniacro.py

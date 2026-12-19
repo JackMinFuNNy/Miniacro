@@ -1469,9 +1469,10 @@ class EditorTab(QWidget):
             try:
                 self.undo_stack.append((self._revision, snapshot or self.doc.tobytes(deflate=True)))
                 del self.undo_stack[:-8]
-                self.redo_stack.clear()
             except Exception:
                 LOG.warning("Unable to record undo state after edit", exc_info=True)
+                self.undo_stack.clear()
+            self.redo_stack.clear()
 
             self._revision = object()
             self.status()
@@ -1495,6 +1496,9 @@ class EditorTab(QWidget):
             del self.redo_stack[:-8]
         except Exception:
             LOG.warning("Unable to record redo state during undo", exc_info=True)
+            new_doc.close()
+            QMessageBox.warning(self, "Отмена", "Не удалось сохранить текущее состояние. Документ оставлен без изменений.")
+            return
         self.undo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
@@ -1524,6 +1528,9 @@ class EditorTab(QWidget):
             del self.undo_stack[:-8]
         except Exception:
             LOG.warning("Unable to record undo state during redo", exc_info=True)
+            new_doc.close()
+            QMessageBox.warning(self, "Повтор", "Не удалось сохранить текущее состояние. Документ оставлен без изменений.")
+            return
         self.redo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
@@ -2704,7 +2711,7 @@ class ConvertTab(QWidget):
                            "--headless", "--norestore", "--convert-to", "pdf",
                            "--outdir", str(dest), *(str(p.resolve()) for p in batch)]
                     try:
-                        result = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                        result = subprocess.run(cmd, check=False, capture_output=True, timeout=timeout,
                                                 env=office_environment())
                     except subprocess.TimeoutExpired:
                         return None

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.19-pro.1
+VERSION: 2026.12.19-pro.2
 Вкладки: редактор PDF, пакетные операции, конвертация.
 Зависимости:
     pip install PySide6 PyMuPDF
@@ -43,7 +43,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF, QSetting
 from PySide6.QtGui import (QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence,
                            QShortcut)
 from PySide6.QtWidgets import (
-    QTabBar, QMenu, QBoxLayout, QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
+    QMenu, QBoxLayout, QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QFileDialog, QListWidget, QListWidgetItem, QGraphicsView, QGraphicsScene,
     QGraphicsPixmapItem, QGraphicsItem, QSplitter, QMessageBox, QInputDialog,
     QLineEdit, QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
@@ -218,6 +218,31 @@ def office_environment():
 
 
 def find_soffice() -> str | None:
+    saved = SETTINGS.value("office/executable", "")
+    if saved and Path(saved).is_file() and os.access(saved, os.X_OK):
+        return saved
+    if sys.platform == "win32":
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for key in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe",
+                        r"SOFTWARE\LibreOffice\UNO\InstallPath"):
+                try:
+                    with winreg.OpenKey(hive, key) as entry:
+                        value = winreg.QueryValueEx(entry, "")[0]
+                    location = Path(os.path.expandvars(value.strip('"')))
+                    candidate = location / "soffice.exe" if location.is_dir() else location
+                    if candidate.name.lower() == "soffice.exe" and candidate.is_file():
+                        return str(candidate)
+                except OSError:
+                    continue
+        for name in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            if not os.environ.get(name):
+                continue
+            root = Path(os.environ[name])
+            for directory in (root, root / "Programs"):
+                exe = directory / "LibreOffice" / "program" / "soffice.exe"
+                if exe.is_file():
+                    return str(exe)
     for c in ("soffice", "libreoffice"):
         if w := shutil.which(c):
             return w
@@ -361,8 +386,8 @@ QTabBar#sections::tab {padding:12px 20px; background:#142137; color:#c8d3e2; fon
 QTabBar#sections::tab:selected {background:#253954; color:white; border-bottom-color:#79a6ff;}
 QTabBar#sections::tab:hover {background:#304668;}
 QLabel#brand {background:#142137; color:white; font-size:18px; font-weight:bold; padding:0 24px;}
-QTabBar#documents::tab {background:#e5eaf1; padding:7px 12px; color:#59687c;}
-QTabBar#documents::tab:selected {color:#234dc0; background:white; border-top:2px solid #285be5;}
+QListWidget#documents::item {padding:7px 5px;}
+QListWidget#documents::item:selected {background:#d9e6ff;color:#1547bd;font-weight:600;}
 QWidget#files {background:#e5eaf1;}
 QWidget#bar, QWidget#properties, QWidget#bottom {background:white;}
 QLabel#heading {font-weight:600; font-size:15px;}
@@ -985,15 +1010,12 @@ class EditorTab(QWidget):
 
         files = strip("files")
         command(files,"Открыть…",lambda: self.open_pdf())
-        self.documents = QTabBar()
+        self.documents = QListWidget()
         self.documents.setObjectName("documents")
-        self.documents.setExpanding(False)
-        self.documents.setElideMode(Qt.ElideMiddle)
-        self.documents.setUsesScrollButtons(True)
-        self.documents.setTabsClosable(True)
-        self.documents.currentChanged.connect(self.switch_document)
-        self.documents.tabCloseRequested.connect(self.close_document)
-        files.addWidget(self.documents,1)
+        self.documents.setTextElideMode(Qt.ElideMiddle)
+        self.documents.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.documents.currentRowChanged.connect(self.switch_document)
+        files.addStretch()
         self.changes = QLabel()
         files.addWidget(self.changes)
 
@@ -1093,7 +1115,20 @@ class EditorTab(QWidget):
         self.view.zoom_delta.connect(self.zoom_by)
         self.work = QHBoxLayout()
         self.work.setSpacing(0)
-        self.work.addWidget(self.thumbs)
+        sidebar = QWidget()
+        sidebar.setFixedWidth(198)
+        left = QVBoxLayout(sidebar)
+        left.setContentsMargins(6,6,6,6)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel("Документы"),1)
+        close = command(heading,"×",self.close_current)
+        close.setToolTip("Закрыть выбранный PDF • Ctrl+W")
+        QShortcut(QKeySequence.Close, self, self.close_current)
+        left.addLayout(heading)
+        left.addWidget(self.documents,1)
+        self.thumbs.setFixedWidth(186)
+        left.addWidget(self.thumbs,2)
+        self.work.addWidget(sidebar)
         self.work.addWidget(self.view,1)
         self.work.addWidget(self.image_bar)
         root.addLayout(self.work,1)
@@ -1170,17 +1205,26 @@ class EditorTab(QWidget):
                              (self._revision is not self._saved or self.pending()) else "")
         self.placeholder.setVisible(self.doc is None)
 
+    def close_current(self):
+        row = self.documents.currentRow()
+        if row >= 0:
+            self.close_document(row)
+
     def track_document(self, path, activate=True):
         bar = self.documents
         previous = bar.blockSignals(True)
         try:
-            index = next((i for i in range(bar.count()) if bar.tabData(i)==path), -1)
+            index = next((i for i in range(bar.count())
+                          if bar.item(i).data(Qt.UserRole) == path), -1)
             if index < 0:
-                index = bar.addTab(path.name.replace("&","&&"))
-                bar.setTabData(index,path)
-                bar.setTabToolTip(index,str(path))
+                item = QListWidgetItem(path.name)
+                item.setData(Qt.UserRole, path)
+                item.setToolTip(str(path))
+                bar.addItem(item)
+                index = bar.count() - 1
             if activate:
-                bar.setCurrentIndex(index)
+                bar.setCurrentRow(index)
+                bar.scrollToItem(bar.item(index))
         finally:
             bar.blockSignals(previous)
         self.status()
@@ -1191,10 +1235,11 @@ class EditorTab(QWidget):
             return by_path.get(path.absolute(),path) if path else path
         bar = self.documents
         for index in range(bar.count()):
-            path = renamed(bar.tabData(index))
-            bar.setTabData(index,path)
-            bar.setTabText(index,path.name.replace("&","&&"))
-            bar.setTabToolTip(index,str(path))
+            item = bar.item(index)
+            path = renamed(item.data(Qt.UserRole))
+            item.setData(Qt.UserRole,path)
+            item.setText(path.name)
+            item.setToolTip(str(path))
         self.page_positions = {renamed(p):n for p,n in self.page_positions.items()}
         if self.path != renamed(self.path):
             self.path = renamed(self.path)
@@ -1202,7 +1247,9 @@ class EditorTab(QWidget):
             self.info.setText(self.path.name)
 
     def switch_document(self, index):
-        path = self.documents.tabData(index)
+        if index < 0:
+            return
+        path = self.documents.item(index).data(Qt.UserRole)
         if path and path != self.path:
             self.open_pdf(path)
             if self.path:
@@ -1210,14 +1257,14 @@ class EditorTab(QWidget):
 
     def close_document(self, index):
         bar = self.documents
-        path = bar.tabData(index)
+        path = bar.item(index).data(Qt.UserRole)
         if path == self.path:
             if not self.confirm_close():
                 return
             if self.path != path:
                 return
             if bar.count()>1:
-                target = bar.tabData(index-1 if index else 1)
+                target = bar.item(index-1 if index else 1).data(Qt.UserRole)
                 self.open_pdf(target, confirmed=True)
                 if self.path != target:
                     return
@@ -1230,7 +1277,7 @@ class EditorTab(QWidget):
                 self.show_page(-1)
                 self.status()
         self.page_positions.pop(path,None)
-        bar.removeTab(index)
+        bar.takeItem(index)
 
     def _select_page(self, row):
         if self._sync:
@@ -2226,6 +2273,127 @@ class RenameTab(QWidget):
             QMessageBox.information(self, "Откат", msg)
 
 
+def facsimile_docx(source, target):
+    """Keep the original page layout for forms and scanned documents."""
+    from io import BytesIO
+    from docx import Document
+    from docx.enum.section import WD_SECTION
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    from docx.shared import Pt
+
+    doc = Document()
+    with fitz.open(str(source)) as pdf:
+        for index, page in enumerate(pdf):
+            width, height = page.rect.width, page.rect.height
+            section = doc.add_section(WD_SECTION.NEW_PAGE) if index else doc.sections[0]
+            section.page_width, section.page_height = Pt(width), Pt(height)
+            section.left_margin = section.right_margin = Pt(0)
+            section.top_margin = section.bottom_margin = Pt(0)
+            section.header_distance = section.footer_distance = Pt(0)
+            scale = min(2.5, 4000 / max(width, height))
+            image = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            paragraph = doc.add_paragraph()
+            fmt = paragraph.paragraph_format
+            fmt.space_before = fmt.space_after = Pt(0)
+            fmt.line_spacing = Pt(1)
+            run = paragraph.add_run()
+            run.font.size = Pt(1)
+            # Anchor to the physical page. Inline images shift with font metrics in Writer.
+            inline = run.add_picture(BytesIO(image.tobytes("png")), width=Pt(width), height=Pt(height))._inline
+            anchor = parse_xml(f"""
+                <wp:anchor {nsdecls('wp')} distT="0" distB="0" distL="0" distR="0"
+                    simplePos="0" relativeHeight="0" behindDoc="1" locked="0"
+                    layoutInCell="1" allowOverlap="1">
+                    <wp:simplePos x="0" y="0"/>
+                    <wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>
+                    <wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>
+                </wp:anchor>""")
+            anchor.append(inline.extent)
+            anchor.append(parse_xml(f'<wp:wrapNone {nsdecls("wp")}/>'))
+            anchor.extend(list(inline))
+            inline.getparent().replace(inline, anchor)
+    doc.save(str(target))
+
+
+def source_lines(source):
+    """Map unique horizontal text lines to their original underline positions."""
+    lines = {}
+    with fitz.open(str(source)) as pdf:
+        for page in pdf:
+            rules = [d["rect"] for d in page.get_drawings()
+                     if d["rect"].height <= 1.5 and d["rect"].width >= 3]
+            for block in page.get_text("rawdict", flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]:
+                for line in block.get("lines", []):
+                    if line["dir"][0] < .99:
+                        continue
+                    left, _, right, _ = line["bbox"]
+                    chars = []
+                    marked = set()
+                    for span in line["spans"]:
+                        base = span["origin"][1]
+                        nearby = [r for r in rules if 0.2 < r.y0 - base <= span["size"] * .2
+                                  and r.x0 >= left - 3 and r.x1 <= right + 3]
+                        for char in span["chars"]:
+                            mid = (char["bbox"][0] + char["bbox"][2])/2
+                            if any(r.x0 <= mid <= r.x1 for r in nearby):
+                                marked.add(len(chars))
+                            chars.append(char["c"])
+                    key = "".join(chars).rstrip()
+                    lines[key] = (marked, right - left >= .8 * page.rect.width) if key not in lines else None
+    return lines
+
+
+def editable_docx(source, target):
+    from copy import deepcopy
+    from itertools import groupby
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.text.run import Run
+    from docx.text.paragraph import Paragraph
+    from pdf2docx import Converter
+
+    converter = Converter(str(source))
+    try:
+        converter.convert(str(target), line_break_free_space_ratio=0.02, ignore_page_error=False)
+    finally:
+        converter.close()
+    lines = source_lines(source)
+    doc = Document(str(target))
+    for node in doc.element.body.iter(qn("w:p")):
+        paragraph = Paragraph(node, doc)
+        text = paragraph.text.rstrip()
+        match = lines.get(text)
+        if match is None or not text:
+            continue
+        marked, near_edge = match
+        offset = 0
+        for run in paragraph.runs:
+            content = run.text
+            start = offset
+            offset += len(content)
+            if not content or any(child.tag not in (qn("w:rPr"), qn("w:t")) for child in run._r):
+                continue
+            if near_edge and len(text) >= 55:
+                props = run._r.get_or_add_rPr()
+                if props.find(qn("w:w")) is None:
+                    scale = OxmlElement("w:w")
+                    scale.set(qn("w:val"), "97")
+                    props.append(scale)
+            if not marked or run.underline or not any(i in marked for i in range(start, offset)):
+                continue
+            for underlined, group in groupby(range(start, offset), key=marked.__contains__):
+                fragment = deepcopy(run._r)
+                run._r.addprevious(fragment)
+                part = Run(fragment, paragraph)
+                part.text = "".join(content[i-start] for i in group)
+                if underlined:
+                    part.underline = True
+            paragraph._p.remove(run._r)
+    doc.save(str(target))
+
+
 class ConvertTab(QWidget):
     """Конвертация PDF ⇄ Word. Пачки по 20, fallback по одному при таймауте."""
 
@@ -2237,7 +2405,7 @@ class ConvertTab(QWidget):
         root = QVBoxLayout(self)
         top = QFormLayout()
         self.mode = QComboBox()
-        self.mode.addItems(["PDF → DOCX", "DOCX/DOC/RTF/ODT → PDF"])
+        self.mode.addItems(["PDF → DOCX", "DOCX/DOC → PDF", "RTF/ODT → PDF"])
         self.mode.currentIndexChanged.connect(self.sync_mode)
         self.engine = QComboBox()
         self.engine.addItems(["auto", "libreoffice", "word"])
@@ -2248,7 +2416,15 @@ class ConvertTab(QWidget):
         oh.addWidget(self.out)
         oh.addWidget(ob)
         top.addRow("Направление:", self.mode)
-        top.addRow("Движок (для →PDF):", self.engine)
+        engines = QHBoxLayout()
+        engines.addWidget(self.engine)
+        self.office_btn = QPushButton("Указать LibreOffice…")
+        self.office_btn.clicked.connect(self.choose_office)
+        engines.addWidget(self.office_btn)
+        top.addRow("Движок Word → PDF", engines)
+        self.layout_mode = QComboBox()
+        self.layout_mode.addItems(["Редактируемый текст", "Точный вид — страницы как изображения"])
+        top.addRow("Формат DOCX", self.layout_mode)
         top.addRow("Папка результата:", oh)
         root.addLayout(top)
         bar = QHBoxLayout()
@@ -2298,10 +2474,28 @@ class ConvertTab(QWidget):
                 item.setHidden(text not in item.text().lower())
 
     def exts(self):
-        return PDF_EXT if self.mode.currentIndex() == 0 else DOC_EXT
+        return (PDF_EXT, {".docx", ".doc"}, {".rtf", ".odt"})[self.mode.currentIndex()]
+
+    def choose_office(self):
+        name = "soffice.exe" if sys.platform == "win32" else "soffice"
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Выберите {name} из папки LibreOffice/program", "",
+            "LibreOffice (soffice.exe soffice.com)" if sys.platform == "win32" else "LibreOffice (soffice libreoffice)")
+        if not path:
+            return
+        if Path(path).name.lower() not in {"soffice", "soffice.exe", "soffice.com", "libreoffice"} or not os.access(path, os.X_OK):
+            QMessageBox.warning(self, "LibreOffice", f"Выберите исполняемый файл {name}.")
+            return
+        SETTINGS.setValue("office/executable", path)
+        self.engine.setCurrentIndex(1)
+        self.log.append(f"LibreOffice — {path}")
 
     def sync_mode(self):
-        self.engine.setEnabled(self.mode.currentIndex() == 1)
+        word = self.mode.currentIndex() != 0
+        self.engine.setEnabled(word)
+        self.office_btn.setEnabled(word)
+        self.layout_mode.setEnabled(not word)
+        self.filter_edit.clear()
         self.reload()
 
     def reload(self):
@@ -2318,36 +2512,58 @@ class ConvertTab(QWidget):
         self._apply_filter(self.filter_edit.text())
 
     def add_files(self):
-        pat = "PDF (*.pdf)" if self.mode.currentIndex() == 0 else "Word (*.docx *.doc *.rtf *.odt)"
+        pat = ("PDF (*.pdf)", "Word (*.docx *.doc)", "RTF/ODT (*.rtf *.odt)")[self.mode.currentIndex()]
         fs, _ = QFileDialog.getOpenFileNames(self, "Файлы", last_dir("open"), pat)
         if fs:
             remember_dir("open", fs[0])
             self.add_paths([Path(f) for f in fs])
 
     def add_folder(self):
-        d = QFileDialog.getExistingDirectory(self, "Папка", last_dir("open"))
-        if d:
-            remember_dir("open", d)
-            self.add_paths(iter_files(Path(d), self.exts()))
+        folder = QFileDialog.getExistingDirectory(self, "Добавить папку с документами", last_dir("open"))
+        if folder:
+            remember_dir("open", folder)
+            self.add_paths([Path(folder)])
 
     def add_paths(self, paths):
-        self.files = sorted(set(self.files) | {p for p in paths
-                                               if p.suffix.lower() in self.exts()})
+        extensions = self.exts()
+        matches = set()
+        errors = []
+        for source in paths:
+            source = Path(source)
+            if source.is_dir():
+                for root, _, names in os.walk(source, onerror=errors.append):
+                    for name in names:
+                        if not name.startswith("~$") and Path(name).suffix.lower() in extensions:
+                            candidate = Path(root) / name
+                            if candidate.is_file():
+                                matches.add(candidate)
+            elif source.is_file() and not source.name.startswith("~$") and source.suffix.lower() in extensions:
+                matches.add(source)
+        added = matches.difference(self.files)
+        self.files = sorted(set(self.files) | matches)
+        self.filter_edit.clear()
         self.reload()
+        if matches:
+            self.log.append(f"Найдено {len(matches)}, добавлено {len(added)}, в очереди {self.list.count()}")
+        else:
+            self.log.append("Подходящие файлы не найдены. Форматы " + ", ".join(sorted(extensions)))
+        for error in errors[:3]:
+            self.log.append(str(error))
 
     def clear(self):
-        self.files = []
+        self.files = [p for p in self.files if p.suffix.lower() not in self.exts()]
         self.reload()
 
     def export_list(self):
-        if not self.files:
+        files = [p for p in self.files if p.suffix.lower() in self.exts()]
+        if not files:
             return
         f, _ = QFileDialog.getSaveFileName(
             self, "Экспорт списка", last_dir("save") or "", "Текст (*.txt)")
         if not f:
             return
         remember_dir("save", f)
-        Path(f).write_text("\n".join(p.name for p in self.files), encoding="utf-8")
+        Path(f).write_text("\n".join(p.name for p in files), encoding="utf-8")
         QMessageBox.information(self, "Экспорт", f"Сохранено: {f}")
 
     def pick_out(self):
@@ -2375,6 +2591,13 @@ class ConvertTab(QWidget):
         if not files:
             return QMessageBox.information(self, "Пусто", "Добавь файлы.")
         engine = self.engine.currentText()
+        exact = self.layout_mode.currentIndex() == 1
+        office = find_soffice() if self.mode.currentIndex() != 0 else None
+        if engine == "libreoffice" and self.mode.currentIndex() != 0 and not office:
+            QMessageBox.information(self, "LibreOffice",
+                "Установите LibreOffice Writer или нажмите «Указать LibreOffice…» и выберите "
+                "файл soffice.exe из папки program. Если установлен Microsoft Word, выберите word.")
+            return
         to_docx = self.mode.currentIndex() == 0
         # Коллизии имён результата: одинаковые stem из разных папок затрут друг друга
         by_stem: dict[str, list[Path]] = {}
@@ -2408,10 +2631,6 @@ class ConvertTab(QWidget):
         def job(w: Worker):
             n = len(files)
             if to_docx:
-                try:
-                    from pdf2docx import Converter
-                except ImportError:
-                    raise RuntimeError("Нет pdf2docx. Выполни: pip install pdf2docx")
                 bad = 0
                 for i, p in enumerate(files, 1):
                     if w.isInterruptionRequested():
@@ -2419,13 +2638,10 @@ class ConvertTab(QWidget):
                         return
                     w.log.emit(f"[{i}/{n}] {p.name}")
                     try:
-                        cv = Converter(str(p))
-                        try:
-                            target = out / (sanitize(p.stem) + ".docx")
-                            with output_file(target) as tmp:
-                                cv.convert(str(tmp))
-                        finally:
-                            cv.close()
+                        target = out / (sanitize(p.stem) + ".docx")
+                        with output_file(target) as tmp:
+                            convert_page = facsimile_docx if exact else editable_docx
+                            convert_page(p, tmp)
                     except Exception as e:
                         bad += 1
                         w.log.emit(f"   ОШИБКА: {e}")
@@ -2436,7 +2652,7 @@ class ConvertTab(QWidget):
                 return
             eng = engine
             if eng == "auto":
-                eng = "libreoffice" if find_soffice() else "word"
+                eng = "libreoffice" if office else "word"
             w.log.emit(f"Движок: {eng}")
             if eng == "word":
                 if platform.system() == "Linux":
@@ -2467,7 +2683,7 @@ class ConvertTab(QWidget):
                     raise RuntimeError(f"Не удалось конвертировать файлов: {bad} из {n}")
                 w.log.emit(f"Готово. Ошибок: {bad}")
                 return
-            exe = find_soffice()
+            exe = office
             if not exe:
                 raise RuntimeError(
                     "LibreOffice не найден. Установи его или выбери движок word.")
@@ -4174,9 +4390,12 @@ class Main(QMainWindow):
         paths = [Path(u.toLocalFile()) for u in e.mimeData().urls()
                  if u.isLocalFile() and u.toLocalFile()]
         files = []
+        i = self.action_index()
+        if i == 2:
+            self.convert.add_paths(paths)
+            return
         for p in paths:
             files.extend(iter_files(p, PDF_EXT | DOC_EXT | IMG_EXT) if p.is_dir() else [p])
-        i = self.action_index()
         if i == 0:
             pdfs = [p for p in files if p.suffix.lower() == ".pdf"]
             if pdfs:
@@ -4186,8 +4405,6 @@ class Main(QMainWindow):
                         self.editor.track_document(path,False)
         elif i == 1:
             self.rename.add_paths(files)
-        elif i == 2:
-            self.convert.add_paths(files)
         elif i == 3:
             self.stamp.add_paths(files)
         elif i == 4:
@@ -4343,6 +4560,25 @@ def selftest() -> int:
             f"нет нужного предупреждения: {stub.warned}"
         tab.doc.close()
         tab.doc = None
+        tab.close()
+
+    def t_conversion_folder():
+        from unittest.mock import patch
+        tab = ConvertTab()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "Вложенная").mkdir()
+            for name in ("А.PDF", "Вложенная/Б.DoCx", "В.doc", "~$В.doc", "Г.odt", "Д.png"):
+                (root / name).touch()
+            with patch.object(QFileDialog, "getExistingDirectory", return_value=td), patch.dict(globals(), remember_dir=lambda *_: None):
+                for index, count in enumerate((1, 2, 1)):
+                    tab.mode.setCurrentIndex(index)
+                    tab.filter_edit.setText("нет совпадений")
+                    tab.add_folder()
+                    tab.add_folder()
+                    assert tab.list.count() == count and not tab.list.item(0).isHidden()
+                tab.clear()
+                assert {p.name for p in tab.files} == {"А.PDF", "Б.DoCx", "В.doc"}
         tab.close()
 
     def t_batch_collisions():
@@ -4535,11 +4771,11 @@ def selftest() -> int:
                 ed.open_pdf(paths[1])
                 ed.rotate(90)
                 with patch.object(ed, "confirm_close", return_value=False):
-                    ed.documents.setCurrentIndex(0)
-                assert ed.path==paths[1] and ed.documents.currentIndex()==1
+                    ed.documents.setCurrentRow(0)
+                assert ed.path==paths[1] and ed.documents.currentRow()==1
                 with patch.object(QMessageBox,"information"):
                     ed.save()
-                ed.documents.setCurrentIndex(0)
+                ed.documents.setCurrentRow(0)
                 assert ed.thumbs.currentRow()==1 and ed.path==paths[0]
                 ed.close_document(0)
                 assert ed.path==paths[1] and ed.doc[0].rotation==90
@@ -4607,6 +4843,7 @@ def selftest() -> int:
     check("Worker: все сигналы на месте", t_worker_signals)
     check("text_width", t_text_width)
     check("del_page: последнюю страницу удалить нельзя", t_del_page_last)
+    check("Convert: смешанная папка и фильтрация", t_conversion_folder)
     check("Convert: коллизии имён результата", t_batch_collisions)
     check("Worker: прерывание -> «Прервано»", t_worker_interrupt)
 
@@ -4642,7 +4879,7 @@ def selftest() -> int:
 def desktop_check(app, win):
     """Проверка собранной программы с настоящим окном и временным документом."""
     from docx import Document
-    from pdf2docx import Converter
+
     from PIL import Image
 
     app.processEvents()
@@ -4672,11 +4909,7 @@ def desktop_check(app, win):
         Image.new("RGB", (40, 20), "red").save(image)
         assert image_ratio(str(image)) == 0.5
         target = folder / "Тест.docx"
-        converter = Converter(str(path))
-        try:
-            converter.convert(str(target))
-        finally:
-            converter.close()
+        editable_docx(path, target)
         assert "MiniAcro" in Document(target)._element.xml
     win.close()
     print("PASS: native window, PDF, rotation, undo/redo, image and DOCX")

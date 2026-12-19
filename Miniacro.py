@@ -4911,6 +4911,8 @@ def desktop_check(app, win):
         target = folder / "Тест.docx"
         editable_docx(path, target)
         assert "MiniAcro" in Document(target)._element.xml
+        facsimile_docx(path, target)
+        assert len(Document(target)._element.xpath("//wp:anchor")) == 1
     win.close()
     print("PASS: native window, PDF, rotation, undo/redo, image and DOCX")
     return 0

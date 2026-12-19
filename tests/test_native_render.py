@@ -1,4 +1,6 @@
 """Regression checks for the native Qt render path and diagnostic fallbacks."""
+from unittest.mock import Mock, patch
+
 import gc
 import logging
 import os
@@ -57,3 +59,22 @@ def test_image_ratio_fallback_still_works(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG, logger=app.LOG.name):
         assert app.image_ratio(str(path)) == 0.5
     assert "Pillow image size unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("operation", ["undo", "redo"])
+def test_failed_snapshot_preserves_document_and_history(operation):
+    with fitz.open() as pdf:
+        pdf.new_page()
+        data = pdf.tobytes()
+    current = Mock()
+    current.tobytes.side_effect = RuntimeError("snapshot failed")
+    editor = Mock(staged=False, doc=current, undo_stack=[], redo_stack=[])
+    entry = (object(), data)
+    getattr(editor, operation + "_stack").append(entry)
+    before = editor.undo_stack.copy(), editor.redo_stack.copy()
+    with patch.object(app.QMessageBox, "warning") as warn:
+        getattr(app.EditorTab, "do_" + operation)(editor)
+    assert editor.doc is current
+    assert (editor.undo_stack, editor.redo_stack) == before
+    current.close.assert_not_called()
+    warn.assert_called_once()

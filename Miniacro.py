@@ -16,6 +16,7 @@ import csv
 from collections import OrderedDict
 from contextlib import contextmanager
 import json
+import logging
 import math
 import os
 import platform
@@ -58,6 +59,7 @@ IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".webp"}
 PRESETS_FILE = Path.home() / ".mini.acro_stamps.json"
 SETTINGS = QSettings("MiniAcro", "MiniAcro")
 MM = 72.0 / 25.4
+LOG = logging.getLogger(__name__)
 
 
 def default_output(name: str) -> Path:
@@ -130,7 +132,7 @@ def get_exif_date(p: Path) -> str:
             if 306 in exif:
                 return str(exif[306]).replace(":", "-").replace(" ", "_")[:19]
     except Exception:
-        pass
+        LOG.debug("EXIF metadata unavailable", exc_info=True)
     return ""
 
 
@@ -156,7 +158,7 @@ def image_ratio(path: str) -> float:
         with Image.open(path) as im:
             return im.height / max(1, im.width)
     except Exception:
-        pass
+        LOG.debug("Pillow image size unavailable; trying MuPDF", exc_info=True)
     pix = None
     try:
         pix = fitz.Pixmap(path)
@@ -173,7 +175,7 @@ def text_width(text: str, size: float, font: str | None) -> float:
         try:
             return fitz.Font(fontfile=font).text_length(text, fontsize=size)
         except Exception:
-            pass
+            LOG.debug("Custom font metrics unavailable; using fallback", exc_info=True)
     try:
         return fitz.get_text_length(text, fontname="helv", fontsize=size)
     except Exception:
@@ -199,7 +201,7 @@ def pdf_fields(p: Path) -> tuple[str, str, str]:
             try:
                 d.close()
             except Exception:
-                pass
+                LOG.warning("Failed to close PDF after reading metadata", exc_info=True)
 
 
 def office_environment():
@@ -608,7 +610,7 @@ def insert_text_best(page: fitz.Page, pt, text: str, size: int, color,
             page.insert_text(pt, text, fontname="TT0", fontfile=font, **kw)
             return True
         except Exception:
-            pass
+            LOG.warning("Custom font insertion failed; using fallback", exc_info=True)
     if has_non_ascii(text):
         return False
     page.insert_text(pt, text, fontname="helv", **kw)
@@ -1363,7 +1365,7 @@ class EditorTab(QWidget):
             try:
                 doc.close()
             except Exception:
-                pass
+                LOG.warning("Failed to close PDF after open error", exc_info=True)
             if self.doc is doc:
                 self.doc = None
                 self.path = None
@@ -1439,7 +1441,7 @@ class EditorTab(QWidget):
                 scale = min(86 / max(page.rect.width, 1), 116 / max(page.rect.height, 1), 0.13)
                 self.thumbs.item(row).setIcon(QIcon(qpixmap(page, scale)))
             except Exception:
-                pass
+                LOG.warning("Thumbnail generation failed", exc_info=True)
             if time.monotonic() >= deadline:
                 break
         self._schedule_thumbs()
@@ -1469,7 +1471,7 @@ class EditorTab(QWidget):
                 del self.undo_stack[:-8]
                 self.redo_stack.clear()
             except Exception:
-                pass
+                LOG.warning("Unable to record undo state after edit", exc_info=True)
 
             self._revision = object()
             self.status()
@@ -1492,7 +1494,7 @@ class EditorTab(QWidget):
             self.redo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
             del self.redo_stack[:-8]
         except Exception:
-            pass
+            LOG.warning("Unable to record redo state during undo", exc_info=True)
         self.undo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
@@ -1501,7 +1503,7 @@ class EditorTab(QWidget):
         try:
             old_doc.close()
         except Exception:
-            pass
+            LOG.warning("Unable to close previous document during undo", exc_info=True)
         self.refresh(self.thumbs.currentRow())
 
     def do_redo(self):
@@ -1521,7 +1523,7 @@ class EditorTab(QWidget):
             self.undo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
             del self.undo_stack[:-8]
         except Exception:
-            pass
+            LOG.warning("Unable to record undo state during redo", exc_info=True)
         self.redo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
@@ -1530,7 +1532,7 @@ class EditorTab(QWidget):
         try:
             old_doc.close()
         except Exception:
-            pass
+            LOG.warning("Unable to close previous document during redo", exc_info=True)
         self.refresh(self.thumbs.currentRow())
 
     def _need(self) -> bool:
@@ -2021,7 +2023,7 @@ class EditorTab(QWidget):
         try:
             old_doc.close()
         except Exception:
-            pass
+            LOG.warning("Failed to close document before replacing file", exc_info=True)
         try:
             os.replace(tmp, target)
         except Exception as e:
@@ -3498,7 +3500,7 @@ class StampTab(QWidget):
                         try:
                             doc.close()
                         except Exception:
-                            pass
+                            LOG.warning("Failed to close PDF after batch image insertion", exc_info=True)
                 except Exception as e:
                     w.log.emit(f"   ОШИБКА: {e}")
                 w.report_progress(i, n)
@@ -4056,7 +4058,7 @@ class BatchTab(QWidget):
                         try:
                             doc.close()
                         except Exception:
-                            pass
+                            LOG.warning("Failed to close PDF after batch processing", exc_info=True)
                 except Exception as e:
                     counter['num'] = first_number
                     bad += 1

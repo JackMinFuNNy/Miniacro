@@ -21,7 +21,7 @@ def main():
         raise RuntimeError(f"Unexpected architecture: {machine}, {target}")
     print(target, platform.platform(), sys.version, flush=True)
     # Run GUI checks before packaging. The archive is also launched below.
-    gui = [sys.executable, "-u", "perf_gui.py"]
+    gui = [sys.executable, "-u", str(Path(__file__).with_name("perf_gui.py"))]
     if os_name == "Linux" and not os.environ.get("DISPLAY"):
         gui = ["xvfb-run", "-a"] + gui
     subprocess.run(gui, check=True, timeout=300)

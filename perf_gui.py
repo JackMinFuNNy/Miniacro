@@ -171,7 +171,7 @@ def settle(app, editor):
     timer = QTimer()
 
     def check():
-        if not editor.thumbs.item(PAGES - 1).icon().isNull() or ms(start) > 45000:
+        if not editor._pending_thumbs or ms(start) > 45000:
             loop.quit()
 
     timer.timeout.connect(check)
@@ -187,6 +187,10 @@ def reader(app, win, path, capture):
     e = win.editor
     win.tabs.setCurrentWidget(e)
     app.processEvents()
+    if e.thumbs.isHidden():
+        e.page_toggle.click()
+        app.processEvents()
+    assert e.thumbs.isVisible()
     meter = Paints(e.view)
     opening = meter.measure(lambda: e.open_pdf(str(path)))
     assert e.doc and len(e.doc) == PAGES and e.thumbs.currentRow() == 0

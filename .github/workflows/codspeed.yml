@@ -1,0 +1,37 @@
+name: CodSpeed
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  benchmarks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install Qt and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0
+          python -m pip install -r requirements.txt pytest-codspeed==5.1.0
+      - name: Verify benchmark outputs
+        run: python -m pytest -q benchmarks
+      - name: Measure MiniAcro CPU performance
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: simulation
+          run: python -m pytest benchmarks --codspeed

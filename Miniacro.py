@@ -278,9 +278,10 @@ def has_non_ascii(s: str) -> bool:
 
 def qpixmap(page: fitz.Page, zoom: float) -> QPixmap:
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    # Копируем буфер MuPDF в память Qt один раз, пока pix ещё жив.
+    # RGB32 owns its buffer: convert once while the MuPDF pixmap is alive.
+    # This avoids copying RGB888 before the conversion required by Qt.
     img = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-    return QPixmap.fromImage(img.copy())
+    return QPixmap.fromImage(img.convertToFormat(QImage.Format_RGB32))
 
 
 def parse_ranges(s: str, n: int) -> list[list[int]]:

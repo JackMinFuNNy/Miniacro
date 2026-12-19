@@ -64,3 +64,21 @@ def test_batch_compress(report, benchmark):
 
     with fitz.open(stream=benchmark(compress), filetype="pdf") as result:
         assert len(result) == 10 and "0.00" in result[9].get_text()
+
+
+# Both render paths run on the same CI worker and identical synthetic data.
+@pytest.mark.parametrize("scale", [1.5, 2.0], ids=["normal", "zoom"])
+@pytest.mark.parametrize("variant", ["baseline", "candidate"])
+def test_render_paired(qt, report, benchmark, scale, variant):
+    from PySide6.QtGui import QPixmap
+
+    def baseline(page, zoom):
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        image = QImage(pix.samples_mv, pix.width, pix.height, pix.stride,
+                       QImage.Format_RGB888)
+        return QPixmap.fromImage(image.copy())
+
+    render = baseline if variant == "baseline" else app.qpixmap
+    result = benchmark(render, report, scale)
+    assert not result.isNull()
+    assert result.toImage() == baseline(report, scale).toImage()

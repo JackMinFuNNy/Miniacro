@@ -873,7 +873,12 @@ class Worker(QThread):
 
     def run(self):
         try:
-            self.fn(self)
+            try:
+                self.fn(self)
+            finally:
+                # A finished worker must not retain the batch inputs via its closure.
+                self.fn = None
+                fitz.TOOLS.store_shrink(100)
             if self.isInterruptionRequested():
                 self.finished_ok.emit(True, "Прервано")
             else:
@@ -1745,6 +1750,9 @@ class ContinuousReader(QDialog):
 
 
 class EditorTab(QWidget):
+    PAGE_CACHE_BYTES = 16 * 1024 * 1024
+    THUMB_LIMIT = 128
+
     def __init__(self):
         super().__init__()
         self.doc: fitz.Document | None = None
@@ -1770,6 +1778,7 @@ class EditorTab(QWidget):
         self._sync = False
         self._pages = OrderedDict()
         self._page_bytes = 0
+        self._thumb_rows = set()
         self._pending_thumbs = OrderedDict()
         self._thumb_timer = QTimer(self)
         self._thumb_timer.setSingleShot(True)
@@ -1926,6 +1935,7 @@ class EditorTab(QWidget):
         self.thumbs.setVerticalScrollMode(QAbstractItemView.ScrollPerItem)
         self.thumbs.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.thumbs.setDragDropMode(QAbstractItemView.InternalMove)
+        self.thumbs.verticalScrollBar().valueChanged.connect(self._window_thumbs)
         self.thumbs.currentRowChanged.connect(self._select_page)
         self.thumbs.model().rowsMoved.connect(self.apply_order)
         self.scene = QGraphicsScene(self)
@@ -2013,6 +2023,7 @@ class EditorTab(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.placeholder.setGeometry(self.view.viewport().rect())
+        self._window_thumbs()
         compact = self.width() < 1180 or self.height() < 505
         if self.compact == compact:
             return
@@ -2176,6 +2187,25 @@ class EditorTab(QWidget):
             if self.path:
                 self.track_document(self.path)
 
+    def _release_document(self):
+        self.animation.stop()
+        self.view.resetTransform()
+        self._thumb_timer.stop()
+        self.drop_staged()
+        self.tbtn.setChecked(False)
+        self.shape_mode = self.shape_start = self.cursor_pt = self.draft_text = None
+        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.clear_shape()
+        self.neighbors.clear()
+        self.scene.clear()
+        self.detail.timer.stop()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._invalidate_pages()
+        self.doc.close()
+        self.doc = self.path = None
+        fitz.TOOLS.store_shrink(100)
+
     def close_document(self, index):
         bar = self.documents
         path = bar.item(index).data(Qt.UserRole)
@@ -2190,12 +2220,8 @@ class EditorTab(QWidget):
                 if self.path != target:
                     return
             else:
-                self.doc.close()
-                self.doc = self.path = None
-                self.undo_stack.clear()
-                self.redo_stack.clear()
+                self._release_document()
                 self.refresh()
-                self.show_page(-1)
                 self.status()
         self.page_positions.pop(path,None)
         bar.takeItem(index)
@@ -2272,13 +2298,7 @@ class EditorTab(QWidget):
             if self.doc:
                 self.clear_recovery()
                 self.page_positions[self.path] = max(0,self.thumbs.currentRow())
-                self.doc.close()
-            self.drop_staged()
-            self.scene.clear()
-            self.staged = None
-            self.undo_stack = []
-            self.redo_stack = []
-            self.tbtn.setChecked(False)
+                self._release_document()
             self._revision = self._saved = object()
             self.doc, self.path = doc, Path(path)
             self._full_save = False
@@ -2316,7 +2336,7 @@ class EditorTab(QWidget):
             self._pages.move_to_end(key)
             return self._pages[key]
         pm = self._render_page(self.doc[row])
-        limit = 24 * 1024 * 1024
+        limit = self.PAGE_CACHE_BYTES
         size = pm.width() * pm.height() * 4
         if size <= limit:
             while self._pages and (self._page_bytes + size > limit or len(self._pages) >= 4):
@@ -2329,6 +2349,7 @@ class EditorTab(QWidget):
     def refresh(self, keep=0):
         self._thumb_timer.stop()
         self._pending_thumbs.clear()
+        self._thumb_rows.clear()
         self._invalidate_pages()
         self._sync = True
         self.thumbs.clear()
@@ -2341,7 +2362,28 @@ class EditorTab(QWidget):
             self.thumbs.setCurrentRow(min(max(0, keep), count - 1))
         self._sync = False
         self.show_page(self.thumbs.currentRow())
-        self._pending_thumbs = OrderedDict.fromkeys(range(count))
+        self._window_thumbs()
+
+    def _window_thumbs(self, *_):
+        if self._sync or self.doc is None:
+            return
+        count = self.thumbs.count()
+        first = self.thumbs.verticalScrollBar().value()
+        if count <= self.THUMB_LIMIT:
+            rows = range(count)
+        else:
+            # Keep a short runway around the viewport even after scrollbar jumps.
+            visible = self.thumbs.viewport().height() // 116 + 2
+            span = min(self.THUMB_LIMIT, visible + 24)
+            start = max(0, min(first - 8, count - span))
+            rows = range(start, start + span)
+        if self._thumb_rows == set(rows):
+            return
+        for row in self._thumb_rows.difference(rows):
+            self.thumbs.item(row).setIcon(QIcon())
+        self._thumb_rows = set(rows)
+        self._pending_thumbs = OrderedDict.fromkeys(
+            row for row in rows if self.thumbs.item(row).icon().isNull())
         self._schedule_thumbs()
 
     def showEvent(self, event):
@@ -2405,7 +2447,7 @@ class EditorTab(QWidget):
         if self.doc:
             self._invalidate_pages()
             row = self.staged_row if self.staged else self.thumbs.currentRow()
-            if 0 <= row < self.thumbs.count():
+            if row in self._thumb_rows:
                 self.thumbs.item(row).setIcon(QIcon())
                 self._pending_thumbs[row] = None
                 self._schedule_thumbs()

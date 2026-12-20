@@ -1121,6 +1121,18 @@ def replace_simple_span(page, old, new):
                      fontfile=fontfile, color=tuple(c/255 for c in color))
 
 
+def replace_unique_image(doc, row, ref, data):
+    # MuPDF replaces an xref throughout the document. Refuse shared resources.
+    occurrences = 0
+    for page in doc:
+        occurrences += sum(info["xref"] == ref for info in page.get_image_info(xrefs=True))
+        if occurrences > 1:
+            raise ValueError("Изображение используется несколько раз в PDF.")
+    if occurrences != 1 or not any(info["xref"] == ref for info in doc[row].get_image_info(xrefs=True)):
+        raise ValueError("Изображение не найдено.")
+    doc[row].replace_image(ref, stream=data)
+
+
 def redact_region(page, start, end):
     rect = fitz.Rect(start, end)
     rect.normalize()
@@ -1153,6 +1165,138 @@ def compare_documents(first, second):
         if changes:
             result.append(f"Страница {row+1}: " + ", ".join(changes))
     return result
+
+
+class ReadingView(QGraphicsView):
+    zoom_request = Signal(int)
+    viewport_changed = Signal()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if event.modifiers() & Qt.ControlModifier and delta:
+            self.zoom_request.emit(1 if delta > 0 else -1)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewport_changed.emit()
+
+
+class ContinuousReader(QDialog):
+    """Continuous read-only mode. Only visible page rasters are retained."""
+    def __init__(self, doc, initial_row, zoom, parent=None):
+        super().__init__(parent)
+        self.doc = doc
+        self.zoom = zoom
+        self.setWindowTitle("MiniAcro — непрерывное чтение")
+        self.resize(1000, 750)
+        self.positions = []
+        self.rendered = {}
+        self.scene = QGraphicsScene(self)
+        self.view = ReadingView(self.scene)
+        self.view.setBackgroundBrush(QColor("#cdd5df"))
+        self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.view.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.render_visible)
+        self.view.verticalScrollBar().valueChanged.connect(self.schedule)
+        self.view.horizontalScrollBar().valueChanged.connect(self.schedule)
+        self.view.viewport_changed.connect(self.schedule)
+        self.view.zoom_request.connect(self.zoom_by)
+        root = QVBoxLayout(self)
+        root.addWidget(self.view, 1)
+        bottom = QHBoxLayout()
+        self.page_label = QLabel()
+        bottom.addWidget(self.page_label, 1)
+        for label, direction in (("−", -1), ("+", 1)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, d=direction: self.zoom_by(d))
+            bottom.addWidget(button)
+        self.zoom_field = QSpinBox()
+        self.zoom_field.setRange(30, 600)
+        self.zoom_field.setSuffix(" %")
+        self.zoom_field.setKeyboardTracking(False)
+        self.zoom_field.setValue(round(zoom*100))
+        self.zoom_field.valueChanged.connect(lambda value: self.change_zoom(value/100))
+        bottom.addWidget(self.zoom_field)
+        close = QPushButton("Вернуться к редактированию")
+        close.clicked.connect(self.accept)
+        bottom.addWidget(close)
+        root.addLayout(bottom)
+        self.layout_pages()
+        QTimer.singleShot(0, lambda: self.go_to(initial_row))
+
+    def layout_pages(self):
+        self.scene.clear()
+        self.rendered.clear()
+        self.positions = []
+        sizes = [(page.rect.width*self.zoom, page.rect.height*self.zoom) for page in self.doc]
+        widest = max((w for w, _ in sizes), default=1)
+        y = 12.
+        for w, h in sizes:
+            x = (widest-w)/2
+            self.positions.append((x, y, w, h))
+            self.scene.addRect(x, y, w, h, QPen(Qt.NoPen), QColor("white"))
+            y += h+18
+        self.scene.setSceneRect(-12, 0, widest+24, y)
+        self.schedule()
+
+    def schedule(self, *_):
+        self.timer.start(15)
+
+    def go_to(self, row):
+        if self.positions:
+            x, y, w, _ = self.positions[max(0, min(row, len(self.positions)-1))]
+            self.view.centerOn(x+w/2, y+self.view.viewport().height()/2)
+            self.render_visible()
+
+    def current_row(self):
+        center = self.view.mapToScene(self.view.viewport().rect().center()).y()
+        return min(range(len(self.positions)),
+                   key=lambda row: abs(self.positions[row][1]+self.positions[row][3]/2-center),
+                   default=0)
+
+    def zoom_by(self, direction):
+        self.change_zoom(self.zoom * (1.12 if direction > 0 else 1/1.12))
+
+    def change_zoom(self, value):
+        value = min(6., max(.3, value))
+        if value == self.zoom:
+            return
+        row = self.current_row()
+        self.zoom = value
+        blocked = self.zoom_field.blockSignals(True)
+        self.zoom_field.setValue(round(value*100))
+        self.zoom_field.blockSignals(blocked)
+        self.layout_pages()
+        self.go_to(row)
+
+    def render_visible(self):
+        visible = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+        rows = [row for row, (_, y, _, h) in enumerate(self.positions)
+                if y+h >= visible.top()-40 and y <= visible.bottom()+40]
+        for row in list(self.rendered):
+            if row not in rows:
+                self.scene.removeItem(self.rendered.pop(row))
+        for row in rows:
+            if row in self.rendered:
+                continue
+            x, y, w, h = self.positions[row]
+            try:
+                scale = min(self.zoom, self.zoom*math.sqrt(5_000_000/max(1., w*h)))
+                pm = qpixmap(self.doc[row], scale)
+                item = self.scene.addPixmap(pm)
+                item.setTransform(QTransform().scale(w/pm.width(), h/pm.height()))
+                item.setPos(x, y)
+                item.setZValue(1)
+                self.rendered[row] = item
+            except (ValueError, RuntimeError):
+                LOG.warning("Continuous reader render failed", exc_info=True)
+        self.page_label.setText(f"Стр. {self.current_row()+1}/{len(self.positions)}")
 
 
 class EditorTab(QWidget):
@@ -1239,6 +1383,7 @@ class EditorTab(QWidget):
         tools_menu = QMenu(tools)
         for label, handler in (("Найти текст…", self.find_text),
                                ("Заменить строку…", self.replace_text),
+                               ("Заменить исходное изображение…", self.replace_original_image),
                                ("OCR: распознать текст…", self.ocr_page),
                                ("OCR: поисковая копия страницы…", self.ocr_searchable),
                                ("Сравнить PDF…", self.compare_pdf),
@@ -1371,6 +1516,7 @@ class EditorTab(QWidget):
         bottom.addWidget(self.zoom_field)
         command(bottom,"+",lambda: self.zoom_by(1))
         command(bottom,"По ширине",self.fit_width)
+        command(bottom,"Чтение…",self.continuous_read)
         self.compact = None
         self.view.setBackgroundBrush(QColor("#cdd5df"))
         self.placeholder = QLabel("Откройте PDF или перетащите его сюда", self.view.viewport())
@@ -1428,6 +1574,16 @@ class EditorTab(QWidget):
         row = self.thumbs.currentRow()+delta
         if 0 <= row < self.thumbs.count():
             self.thumbs.setCurrentRow(row)
+
+    def continuous_read(self):
+        if not self._need() or not self.commit_image():
+            return
+        reader = ContinuousReader(self.doc, self.thumbs.currentRow(), self.zoom, self)
+        reader.exec()
+        row = reader.current_row()
+        reader.timer.stop()
+        reader.scene.clear()
+        self.thumbs.setCurrentRow(row)
 
     def fit_width(self):
         if self.doc:
@@ -2316,6 +2472,44 @@ class EditorTab(QWidget):
         except (ValueError, RuntimeError) as exc:
             clone.close()
             QMessageBox.warning(self, "Замена", str(exc))
+            return
+        self.doc.close()
+        self.doc = clone
+        self._full_save = True
+        self.push_undo(snapshot)
+        self.show_page(row)
+
+    def replace_original_image(self):
+        if not self._need() or not self.commit_image():
+            return
+        if self._protected:
+            self.notify("Для защищённого PDF требуется отдельная незащищённая копия.")
+            return
+        row = self.thumbs.currentRow()
+        page = self.doc[row]
+        images = [image for image in page.get_image_info(xrefs=True) if image["xref"]]
+        if not images:
+            self.notify("На странице нет доступных исходных изображений.")
+            return
+        labels = [f'{i+1}: {image["width"]}×{image["height"]} px, '
+                  f'x={image["bbox"][0]:.0f}, y={image["bbox"][1]:.0f}'
+                  for i, image in enumerate(images)]
+        label, ok = QInputDialog.getItem(self, "Заменить изображение", "Исходное изображение:",
+                                         labels, 0, False)
+        if not ok:
+            return
+        ref = images[labels.index(label)]["xref"]
+        filename, _ = QFileDialog.getOpenFileName(self, "Новое изображение", "",
+                                                    "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if not filename:
+            return
+        snapshot = self.doc.tobytes(deflate=True)
+        clone = fitz.open(stream=snapshot, filetype="pdf")
+        try:
+            replace_unique_image(clone, row, ref, picture_bytes(filename))
+        except (ValueError, RuntimeError, OSError) as exc:
+            clone.close()
+            QMessageBox.warning(self, "Изображение", str(exc))
             return
         self.doc.close()
         self.doc = clone

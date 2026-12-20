@@ -170,3 +170,34 @@ def test_convert_success_does_not_open_message_box(qt, monkeypatch):
     editor.batch._done(True, "Готово")
     assert "Готово" in editor.statusBar().currentMessage()
     editor.close()
+
+
+def test_continuous_reader(qt):
+    with fitz.open() as pdf:
+        for i in range(12):
+            pdf.new_page().insert_text((30, 45), f"Page {i}")
+        dlg = m.ContinuousReader(pdf, 0, 1.0)
+        dlg.show()
+        qt.processEvents()
+        dlg.go_to(5)
+        assert abs(dlg.current_row()-5) <= 1
+        assert 0 < len(dlg.rendered) < 12
+        dlg.timer.stop()
+        dlg.close()
+
+
+def test_replace_unique_image(tmp_path):
+    from PIL import Image
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    Image.new("RGB", (20, 20), "red").save(first)
+    Image.new("RGB", (20, 20), "blue").save(second)
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        ref = page.insert_image(fitz.Rect(20, 20, 80, 80), filename=first)
+        m.replace_unique_image(pdf, 0, ref, second.read_bytes())
+        pix = page.get_pixmap()
+        assert pix.pixel(40, 40)[2] > pix.pixel(40, 40)[0]
+        pdf.new_page().insert_image(fitz.Rect(20, 20, 80, 80), xref=ref)
+        with pytest.raises(ValueError):
+            m.replace_unique_image(pdf, 0, ref, first.read_bytes())

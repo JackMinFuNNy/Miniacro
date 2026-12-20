@@ -476,11 +476,58 @@ QStatusBar::item {border:0;}
 
 def apply_theme(app: QApplication, dark: bool):
     app.setStyle("Fusion")
-    app.setStyleSheet(DARK_QSS + """
+    theme = DARK_QSS + """
         QTabBar#sections::tab {padding:12px 20px;}
         QLabel#brand {font-size:18px;font-weight:bold;padding:0 24px;}
         QPushButton#primary:enabled {background:#285be5;color:white;}
-        """ if dark else PRO_QSS)
+        """ if dark else PRO_QSS
+    hover, ink, edge, down = (
+        ("#245491", "#ffffff", "#87caff", "#143a70") if dark else
+        ("#c7e2ff", "#082f68", "#2675d6", "#96c7fc")
+    )
+    app.setStyleSheet(theme + f"""
+        QPushButton:enabled:hover, QToolButton:enabled:hover,
+        QComboBox:enabled:hover, QCheckBox:enabled:hover, QRadioButton:enabled:hover {{
+            background: {hover}; color: {ink}; border-color: {edge};
+        }}
+        QPushButton:enabled:checked:hover {{
+            background: #2456a3; color: white; border-color: #84cbff;
+        }}
+        QPushButton#primary:enabled:hover {{
+            background: #103ba5; color: white; border-color: #80caff;
+        }}
+        QPushButton#danger:enabled:hover {{
+            background: #ba293b; color: white; border-color: #ff91a1;
+        }}
+        QPushButton:enabled:pressed, QToolButton:enabled:pressed,
+        QPushButton:enabled:checked:pressed {{
+            background: {down}; color: {ink}; border-color: {edge};
+        }}
+        QPushButton#primary:enabled:pressed {{background: #082775; color: white;}}
+        QPushButton#danger:enabled:pressed {{background: #86162a; color: white;}}
+        QTabBar#sections::tab:enabled:hover, QTabBar::tab:enabled:hover {{
+            background: #28578e; color: white; border-bottom-color: #9cdaff;
+        }}
+        QMenu::item:enabled:selected, QMenuBar::item:enabled:selected,
+        QComboBox QAbstractItemView::item:hover, QListWidget::item:enabled:hover {{
+            background: {hover}; color: {ink};
+        }}
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+        QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+            background-color: {hover};
+        }}
+    """)
+
+
+def color_swatch(button, color):
+    # Keep the sample visible while the button follows the global hover style.
+    sample = QPixmap(18, 18)
+    sample.fill(color)
+    painter = QPainter(sample)
+    painter.setPen(QColor("#8493a5"))
+    painter.drawRect(0, 0, 17, 17)
+    painter.end()
+    button.setIcon(QIcon(sample))
 
 
 def build_plan(files, template, pattern, repl, prefix, suffix, case, tr, start):
@@ -1166,6 +1213,7 @@ class TextDialog(QDialog):
         self.size.setValue(14)
         self.cbtn = QPushButton("Выбрать цвет…")
         self.cbtn.setToolTip("Выбрать цвет надписи")
+        color_swatch(self.cbtn, self.color)
         self.cbtn.clicked.connect(self.pick)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setToolTip("Вставить надпись")
@@ -1188,7 +1236,7 @@ class TextDialog(QDialog):
         c = QColorDialog.getColor(self.color, self)
         if c.isValid():
             self.color = c
-            self.cbtn.setStyleSheet(f"background:{c.name()}")
+            color_swatch(self.cbtn, c)
 
 
 class PageInfo(QLabel):
@@ -3137,7 +3185,7 @@ class EditorTab(QWidget):
             dlg.family.setCurrentFont(QFont(family))
             dlg.size.setValue(size)
             dlg.color = QColor(color)
-            dlg.cbtn.setStyleSheet(f"background:{color}")
+            color_swatch(dlg.cbtn, dlg.color)
             dlg.setWindowTitle("Изменить надпись")
         with FileDialogGuard():
             if dlg.exec() != QDialog.Accepted or not dlg.txt.toPlainText().strip():
@@ -5031,7 +5079,7 @@ class BatchTab(QWidget):
             self._paint_wm_btn()
 
     def _paint_wm_btn(self):
-        self.wm_btn.setStyleSheet(f"background:{self.wm_color.name()}")
+        color_swatch(self.wm_btn, self.wm_color)
 
     def add_files(self):
         fs, _ = QFileDialog.getOpenFileNames(self, "PDF-файлы", last_dir("open"), "PDF (*.pdf)")

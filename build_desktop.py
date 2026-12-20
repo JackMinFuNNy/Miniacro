@@ -1,5 +1,7 @@
 """Build and smoke-test the extracted native package on the target OS."""
 from pathlib import Path
+import hashlib
+import urllib.request
 import os
 import platform
 import shutil
@@ -33,6 +35,20 @@ def main():
         command.extend(["--collect-data", "docx2pdf", "--copy-metadata", "docx2pdf"])
     if os_name == "Darwin":
         command.extend(["--osx-bundle-identifier", "com.github.jackminfunny.miniacro"])
+    hashes = {'rus.traineddata': 'e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225', 'eng.traineddata': '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2', 'LICENSE': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'}
+    directory = Path("build/ocr/tessdata").resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    for filename, digest in hashes.items():
+        dest = directory / filename
+        if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == digest:
+            continue
+        url = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/" + filename
+        with urllib.request.urlopen(url, timeout=60) as response:  # nosec B310
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError(f"Bad OCR data: {filename}")
+        dest.write_bytes(data)
+    command.extend(["--add-data", f"{directory}{os.pathsep}tessdata"])
     subprocess.run(command + ["Miniacro.py"], check=True)
     out = Path("release").resolve()
     out.mkdir(exist_ok=True)

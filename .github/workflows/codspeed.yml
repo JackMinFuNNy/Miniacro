@@ -33,5 +33,5 @@ jobs:
       - name: Measure MiniAcro CPU performance
         uses: CodSpeedHQ/action@v5
         with:
-          mode: simulation
+          mode: simulation,walltime
           run: python -m pytest benchmarks --codspeed

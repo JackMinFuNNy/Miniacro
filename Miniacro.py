@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.19-pro.2
 Вкладки: редактор PDF, пакетные операции, конвертация.
 Зависимости:
     pip install PySide6 PyMuPDF
@@ -13,43 +12,99 @@ VERSION: 2026.12.19-pro.2
 from __future__ import annotations
 
 import csv
-from collections import OrderedDict
-from contextlib import contextmanager
 import json
+import logging
 import math
 import os
 import platform
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 # explicit LibreOffice integration, no shell
 import sys
 import tempfile
 import time
 import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 # В оконном приложении Windows потоки могут отсутствовать, в том числе у библиотек.
 if sys.stdout is None:
-    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - process lifetime
 if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - process lifetime
 
-from PySide6.QtWidgets import QFontComboBox
-from PySide6.QtCore import QBuffer, QIODevice, QSizeF, QMarginsF
-from PySide6.QtGui import QTransform, QPen, QFont, QFontMetricsF, QPdfWriter, QPageSize
 import pymupdf as fitz
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPointF, QSettings, QStandardPaths
-from PySide6.QtGui import (QImage, QPixmap, QIcon, QPainter, QColor, QKeySequence,
-                           QShortcut)
+from PySide6.QtCore import (
+    QBuffer,
+    QIODevice,
+    QMarginsF,
+    QPointF,
+    QSettings,
+    QSize,
+    QSizeF,
+    QStandardPaths,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPageSize,
+    QPainter,
+    QPdfWriter,
+    QPen,
+    QPixmap,
+    QShortcut,
+    QTransform,
+)
 from PySide6.QtWidgets import (
-    QMenu, QBoxLayout, QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
-    QFileDialog, QListWidget, QListWidgetItem, QGraphicsView, QGraphicsScene,
-    QGraphicsPixmapItem, QGraphicsItem, QSplitter, QMessageBox, QInputDialog,
-    QLineEdit, QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton,
-    QTableWidget, QTableWidgetItem, QHeaderView, QTextEdit, QProgressBar,
-    QCheckBox, QGroupBox, QFormLayout, QDialog, QDialogButtonBox, QColorDialog,
-    QAbstractItemView, QStackedWidget, QSizePolicy,
+    QAbstractItemView,
+    QApplication,
+    QBoxLayout,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFontComboBox,
+    QFormLayout,
+    QGraphicsItem,
+    QGraphicsPixmapItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 PDF_EXT = {".pdf"}
@@ -58,6 +113,7 @@ IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".webp"}
 PRESETS_FILE = Path.home() / ".mini.acro_stamps.json"
 SETTINGS = QSettings("MiniAcro", "MiniAcro")
 MM = 72.0 / 25.4
+LOG = logging.getLogger(__name__)
 
 
 def default_output(name: str) -> Path:
@@ -130,7 +186,7 @@ def get_exif_date(p: Path) -> str:
             if 306 in exif:
                 return str(exif[306]).replace(":", "-").replace(" ", "_")[:19]
     except Exception:
-        pass
+        LOG.debug("EXIF metadata unavailable", exc_info=True)
     return ""
 
 
@@ -146,6 +202,7 @@ def make_transparent_png(src: str, opacity: float) -> str | None:
         img.save(str(tmp), "PNG")
         return str(tmp)
     except Exception:
+        LOG.debug("Optional operation failed; using fallback", exc_info=True)
         return None
 
 
@@ -156,12 +213,13 @@ def image_ratio(path: str) -> float:
         with Image.open(path) as im:
             return im.height / max(1, im.width)
     except Exception:
-        pass
+        LOG.debug("Pillow image size unavailable; trying MuPDF", exc_info=True)
     pix = None
     try:
         pix = fitz.Pixmap(path)
         return pix.height / max(1, pix.width)
     except Exception:
+        LOG.debug("Optional operation failed; using fallback", exc_info=True)
         return 1.0
     finally:
         pix = None
@@ -173,10 +231,11 @@ def text_width(text: str, size: float, font: str | None) -> float:
         try:
             return fitz.Font(fontfile=font).text_length(text, fontsize=size)
         except Exception:
-            pass
+            LOG.debug("Custom font metrics unavailable; using fallback", exc_info=True)
     try:
         return fitz.get_text_length(text, fontname="helv", fontsize=size)
     except Exception:
+        LOG.debug("Optional operation failed; using fallback", exc_info=True)
         return len(text) * size * 0.5
 
 
@@ -193,13 +252,14 @@ def pdf_fields(p: Path) -> tuple[str, str, str]:
             head = next((l.strip() for l in d[0].get_text().splitlines() if l.strip()), "")
         return str(n), title, head[:60]
     except Exception:
+        LOG.debug("Optional operation failed; using fallback", exc_info=True)
         return "", "", ""
     finally:
         if d is not None:
             try:
                 d.close()
             except Exception:
-                pass
+                LOG.warning("Failed to close PDF after reading metadata", exc_info=True)
 
 
 def office_environment():
@@ -278,9 +338,10 @@ def has_non_ascii(s: str) -> bool:
 
 def qpixmap(page: fitz.Page, zoom: float) -> QPixmap:
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    # Копируем буфер MuPDF в память Qt один раз, пока pix ещё жив.
+    # RGB32 owns its buffer: convert once while the MuPDF pixmap is alive.
+    # This avoids copying RGB888 before the conversion required by Qt.
     img = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-    return QPixmap.fromImage(img.copy())
+    return QPixmap.fromImage(img.convertToFormat(QImage.Format_RGB32))
 
 
 def parse_ranges(s: str, n: int) -> list[list[int]]:
@@ -601,13 +662,13 @@ def _save_as(doc: fitz.Document, target, **kw):
 
 def insert_text_best(page: fitz.Page, pt, text: str, size: int, color,
                      font: str | None) -> bool:
-    kw = dict(fontsize=size, color=color, rotate=page.rotation)
+    kw = {"fontsize": size, "color": color, "rotate": page.rotation}
     if font:
         try:
             page.insert_text(pt, text, fontname="TT0", fontfile=font, **kw)
             return True
         except Exception:
-            pass
+            LOG.warning("Custom font insertion failed; using fallback", exc_info=True)
     if has_non_ascii(text):
         return False
     page.insert_text(pt, text, fontname="helv", **kw)
@@ -641,8 +702,10 @@ def draw_watermark(page: fitz.Page, text: str, size: int, opacity: float,
                                   fontfile=font, color=color, morph=morph)
                 ok = True
             except Exception:
+                LOG.debug("Optional operation failed; using fallback", exc_info=True)
                 ok = False
         except Exception:
+            LOG.debug("Optional operation failed; using fallback", exc_info=True)
             ok = False
     if not ok:
         try:
@@ -684,6 +747,7 @@ class Worker(QThread):
             else:
                 self.finished_ok.emit(True, "Готово")
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             self.finished_ok.emit(False, f"{type(e).__name__}: {e}")
 
 
@@ -733,11 +797,17 @@ def put_picture(page, data, cx, cy, width, height, angle, vector=False):
 
 def lettering(style):
     """Use one vector layout for both the preview and the saved PDF."""
-    text, family, size, color = style
+    text, family, size, color = style[:4]
     if not 4 <= size <= 200 or len(text) > 20000 or not text.strip():
         raise ValueError("Проверьте размер и длину надписи")
+    if sys.platform == "win32" and family.casefold() in {"sans", "sans-serif"}:
+        family = "Arial"
     font = QFont(family)
     font.setPixelSize(size * 4)
+    if len(style) >= 7:
+        font.setBold(style[4])
+        font.setItalic(style[5])
+        font.setUnderline(style[6])
     metrics = QFontMetricsF(font)
     lines = text.splitlines()
     width = max(metrics.horizontalAdvance(line) for line in lines) + size * 4
@@ -758,7 +828,34 @@ def lettering(style):
         painter.drawText(QPointF(size*2, size + metrics.ascent() + n*metrics.lineSpacing()), line)
     painter.end()
     del writer
-    return bytes(buf.data())
+    data = bytes(buf.data())
+    baselines = [(size + metrics.ascent() + n*metrics.lineSpacing())/4 for n in range(len(lines))]
+    return ensure_label_text(data, lines, baselines, size)
+
+
+def ensure_label_text(data, lines, baselines, size):
+    """Qt may export outlined glyphs. Preserve their appearance and restore search."""
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        page = doc[0]
+        if page.get_text().strip():
+            return data
+        if not page.get_drawings():
+            raise ValueError("Шрифт не отобразился. Выберите другой шрифт.")
+        path = find_font()
+        font = fitz.Font(fontfile=path) if path else fitz.Font("helv")
+        for line, y in zip(lines, baselines):
+            if not line.strip():
+                continue
+            if any(not font.has_glyph(ord(c)) for c in line):
+                raise ValueError("Нет шрифта для текстового слоя. Выберите другой шрифт.")
+            x = size/2
+            pt = min(size, (page.rect.width-x)/font.text_length(line, fontsize=1),
+                     y/font.ascender, (page.rect.height-y)/-font.descender)
+            page.insert_text((x, y), line, fontsize=pt, render_mode=3,
+                             fontname="SearchText" if path else "helv", fontfile=path)
+        if not page.get_text().strip():
+            raise ValueError("Не удалось сохранить текстовый слой.")
+        return doc.tobytes(deflate=True)
 
 
 def remember_layer(page, x, y, w, h, angle, style, data, src=None):
@@ -834,6 +931,16 @@ class PageView(QGraphicsView):
 
     def drawForeground(self, painter, rect):
         pts = self.handles()
+        if isinstance(self.owner, EditorTab) and self.owner.guides:
+            painter.save()
+            r = self.sceneRect()
+            painter.setPen(QPen(QColor("#6680a8"), 0, Qt.DashLine))
+            for fraction in (0.25, 0.5, 0.75):
+                painter.drawLine(QPointF(r.width()*fraction, 0),
+                                 QPointF(r.width()*fraction, r.height()))
+                painter.drawLine(QPointF(0, r.height()*fraction),
+                                 QPointF(r.width(), r.height()*fraction))
+            painter.restore()
         if not pts:
             return
         painter.save()
@@ -893,21 +1000,38 @@ class PageView(QGraphicsView):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             pos = self.mapToScene(e.position().toPoint())
+            if isinstance(self.owner, EditorTab) and self.owner.shape_mode:
+                self.owner.canvas_click(pos)
+                return
             pts = self.handles()
             for i, p in enumerate(pts[:5]):
                 if (pos-p).manhattanLength() <= 13:
                     self.gesture = (i, pts[5], p-pts[5], self.turn.value(),
                                     self.width_spin.value(), self.height_spin.value())
                     return
-            if isinstance(self.owner, EditorTab) and not self.owner.text_mode:
-                if self.owner.select_object(pos):
-                    return
+            if (isinstance(self.owner, EditorTab) and not self.owner.text_mode
+                    and self.owner.select_object(pos)):
+                return
             self.clicked.emit(pos)
         super().mousePressEvent(e)
 
     def wheelEvent(self, e):
-        if e.modifiers() & Qt.ControlModifier:
-            self.zoom_delta.emit(1 if e.angleDelta().y() > 0 else -1)
+        delta = e.angleDelta().y() or e.pixelDelta().y()
+        if e.modifiers() & Qt.ControlModifier and delta:
+            self.zoom_delta.emit(1 if delta > 0 else -1)
+            e.accept()
+        elif isinstance(self.owner, EditorTab) and self.owner.doc and delta:
+            bar = self.verticalScrollBar()
+            direction = 1 if delta < 0 else -1
+            if (direction > 0 and bar.value() == bar.maximum()
+                    or direction < 0 and bar.value() == bar.minimum()):
+                old = self.owner.thumbs.currentRow()
+                self.owner.step_page(direction)
+                if old != self.owner.thumbs.currentRow():
+                    bar.setValue(bar.minimum() if direction > 0 else bar.maximum())
+                e.accept()
+            else:
+                super().wheelEvent(e)
         else:
             super().wheelEvent(e)
 
@@ -936,6 +1060,11 @@ class TextDialog(QDialog):
         lay.addRow("Шрифт:", self.family)
         lay.addRow("Кегль:", self.size)
         lay.addRow("Цвет:", self.cbtn)
+        formats = QHBoxLayout()
+        self.formats = [QCheckBox(label) for label in ("Жирный", "Курсив", "Подчёркнутый")]
+        for checkbox in self.formats:
+            formats.addWidget(checkbox)
+        lay.addRow("Начертание:", formats)
         lay.addRow(bb)
 
     def pick(self):
@@ -963,6 +1092,241 @@ class PageInfo(QLabel):
         self.setText(self.toolTip())
 
 
+def draw_pdf_shape(page, kind, start, end, color, width):
+    """Add native vector paths, independent of display zoom."""
+    if kind not in {"line", "rect", "oval", "arrow"}:
+        raise ValueError("Неизвестная фигура")
+    if kind in {"line", "arrow"}:
+        shape = page.new_shape()
+        shape.draw_line(start, end)
+        if kind == "arrow":
+            angle = math.atan2(end.y-start.y, end.x-start.x)
+            length = min(12, abs(end-start)/3)
+            for offset in (-.5, .5):
+                tip = fitz.Point(end.x-length*math.cos(angle+offset),
+                                 end.y-length*math.sin(angle+offset))
+                shape.draw_line(tip, end)
+        shape.finish(color=color, width=width, closePath=False)
+        shape.commit()
+    else:
+        rect = fitz.Rect(start, end)
+        rect.normalize()
+        if rect.is_empty:
+            raise ValueError("Фигура имеет нулевой размер")
+        (page.draw_rect if kind == "rect" else page.draw_oval)(rect, color=color, width=width)
+
+
+def replace_simple_span(page, old, new):
+    """Replace exactly one complete, unrotated span without altering graphics."""
+    if not new.isprintable() or not old or page.rotation:
+        raise ValueError("Поддерживается простая неповёрнутая строка без переносов.")
+    spans = [(line, span) for block in page.get_text("dict")["blocks"]
+             for line in block.get("lines", []) for span in line["spans"]]
+    hits = [(line, span) for line, span in spans if span["text"] == old]
+    if len(hits) != 1:
+        raise ValueError("Нужна ровно одна строка, совпадающая с исходным текстом целиком.")
+    line, span = hits[0]
+    rect = fitz.Rect(span["bbox"])
+    if line["dir"] != (1.0, 0.0) or len(line["spans"]) != 1:
+        raise ValueError("Сложная строка не поддерживается.")
+    if any(other is not span and rect.intersects(fitz.Rect(other["bbox"]))
+           for _, other in spans):
+        raise ValueError("Строка пересекается с другим текстом.")
+    fontfile = find_font() if has_non_ascii(new) else None
+    if has_non_ascii(new) and not fontfile:
+        raise ValueError("Для кириллицы нужен системный TTF-шрифт.")
+    font = fitz.Font(fontfile=fontfile) if fontfile else fitz.Font("helv")
+    if any(not font.has_glyph(ord(char)) for char in new):
+        raise ValueError("В выбранном шрифте отсутствуют символы.")
+    if font.text_length(new, fontsize=span["size"]) > rect.width:
+        raise ValueError("Новый текст не помещается.")
+    if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
+        raise ValueError("Страница содержит неподтверждённое скрытие текста.")
+    page.add_redact_annot(rect, fill=False, cross_out=False)
+    page.apply_redactions(images=0, graphics=0, text=0)
+    color = fitz.sRGB_to_rgb(span["color"])
+    page.insert_text(span["origin"], new, fontsize=span["size"], fontname="MiniAcroReplacement" if fontfile else "helv",
+                     fontfile=fontfile, color=tuple(c/255 for c in color))
+
+
+def replace_unique_image(doc, row, ref, data):
+    # MuPDF replaces an xref throughout the document. Refuse shared resources.
+    occurrences = 0
+    for page in doc:
+        occurrences += sum(info["xref"] == ref for info in page.get_image_info(xrefs=True))
+        if occurrences > 1:
+            raise ValueError("Изображение используется несколько раз в PDF.")
+    if occurrences != 1 or not any(info["xref"] == ref for info in doc[row].get_image_info(xrefs=True)):
+        raise ValueError("Изображение не найдено.")
+    doc[row].replace_image(ref, stream=data)
+
+
+def redact_region(page, start, end):
+    rect = fitz.Rect(start, end)
+    rect.normalize()
+    if rect.is_empty or not (rect & (page.rect * page.derotation_matrix)):
+        raise ValueError("Пустая область.")
+    if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
+        raise ValueError("Страница содержит другие неподтверждённые области удаления.")
+    page.add_redact_annot(rect, fill=(0, 0, 0), cross_out=False)
+    page.apply_redactions(images=2, graphics=2, text=0)
+
+
+def compare_documents(first, second):
+    """Compare text and low-resolution page pixels; bound per-page allocation."""
+    if first.needs_pass or second.needs_pass:
+        raise ValueError("Сравнение защищённых файлов не поддерживается.")
+    result = []
+    if len(first) != len(second):
+        result.append(f"Число страниц: {len(first)} → {len(second)}")
+    for row in range(min(len(first), len(second))):
+        a, b = first[row], second[row]
+        changes = []
+        if a.get_text() != b.get_text():
+            changes.append("текст")
+        if a.rect != b.rect:
+            changes.append("формат")
+        scale = min(.5, 800/max(1, a.rect.width, a.rect.height, b.rect.width, b.rect.height))
+        if a.get_pixmap(matrix=fitz.Matrix(scale, scale)).digest != b.get_pixmap(
+                matrix=fitz.Matrix(scale, scale)).digest:
+            changes.append("изображение страницы")
+        if changes:
+            result.append(f"Страница {row+1}: " + ", ".join(changes))
+    return result
+
+
+class ReadingView(QGraphicsView):
+    zoom_request = Signal(int)
+    viewport_changed = Signal()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if event.modifiers() & Qt.ControlModifier and delta:
+            self.zoom_request.emit(1 if delta > 0 else -1)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewport_changed.emit()
+
+
+class ContinuousReader(QDialog):
+    """Continuous read-only mode. Only visible page rasters are retained."""
+    def __init__(self, doc, initial_row, zoom, parent=None):
+        super().__init__(parent)
+        self.doc = doc
+        self.zoom = zoom
+        self.setWindowTitle("MiniAcro — непрерывное чтение")
+        self.resize(1000, 750)
+        self.positions = []
+        self.rendered = {}
+        self.scene = QGraphicsScene(self)
+        self.view = ReadingView(self.scene)
+        self.view.setBackgroundBrush(QColor("#cdd5df"))
+        self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.view.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.render_visible)
+        self.view.verticalScrollBar().valueChanged.connect(self.schedule)
+        self.view.horizontalScrollBar().valueChanged.connect(self.schedule)
+        self.view.viewport_changed.connect(self.schedule)
+        self.view.zoom_request.connect(self.zoom_by)
+        root = QVBoxLayout(self)
+        root.addWidget(self.view, 1)
+        bottom = QHBoxLayout()
+        self.page_label = QLabel()
+        bottom.addWidget(self.page_label, 1)
+        for label, direction in (("−", -1), ("+", 1)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, d=direction: self.zoom_by(d))
+            bottom.addWidget(button)
+        self.zoom_field = QSpinBox()
+        self.zoom_field.setRange(30, 600)
+        self.zoom_field.setSuffix(" %")
+        self.zoom_field.setKeyboardTracking(False)
+        self.zoom_field.setValue(round(zoom*100))
+        self.zoom_field.valueChanged.connect(lambda value: self.change_zoom(value/100))
+        bottom.addWidget(self.zoom_field)
+        close = QPushButton("Вернуться к редактированию")
+        close.clicked.connect(self.accept)
+        bottom.addWidget(close)
+        root.addLayout(bottom)
+        self.layout_pages()
+        QTimer.singleShot(0, lambda: self.go_to(initial_row))
+
+    def layout_pages(self):
+        self.scene.clear()
+        self.rendered.clear()
+        self.positions = []
+        sizes = [(page.rect.width*self.zoom, page.rect.height*self.zoom) for page in self.doc]
+        widest = max((w for w, _ in sizes), default=1)
+        y = 12.
+        for w, h in sizes:
+            x = (widest-w)/2
+            self.positions.append((x, y, w, h))
+            self.scene.addRect(x, y, w, h, QPen(Qt.NoPen), QColor("white"))
+            y += h+18
+        self.scene.setSceneRect(-12, 0, widest+24, y)
+        self.schedule()
+
+    def schedule(self, *_):
+        self.timer.start(15)
+
+    def go_to(self, row):
+        if self.positions:
+            x, y, w, _ = self.positions[max(0, min(row, len(self.positions)-1))]
+            self.view.centerOn(x+w/2, y+self.view.viewport().height()/2)
+            self.render_visible()
+
+    def current_row(self):
+        center = self.view.mapToScene(self.view.viewport().rect().center()).y()
+        return min(range(len(self.positions)),
+                   key=lambda row: abs(self.positions[row][1]+self.positions[row][3]/2-center),
+                   default=0)
+
+    def zoom_by(self, direction):
+        self.change_zoom(self.zoom * (1.12 if direction > 0 else 1/1.12))
+
+    def change_zoom(self, value):
+        value = min(6., max(.3, value))
+        if value == self.zoom:
+            return
+        row = self.current_row()
+        self.zoom = value
+        blocked = self.zoom_field.blockSignals(True)
+        self.zoom_field.setValue(round(value*100))
+        self.zoom_field.blockSignals(blocked)
+        self.layout_pages()
+        self.go_to(row)
+
+    def render_visible(self):
+        visible = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+        rows = [row for row, (_, y, _, h) in enumerate(self.positions)
+                if y+h >= visible.top()-40 and y <= visible.bottom()+40]
+        for row in list(self.rendered):
+            if row not in rows:
+                self.scene.removeItem(self.rendered.pop(row))
+        for row in rows:
+            if row in self.rendered:
+                continue
+            x, y, w, h = self.positions[row]
+            try:
+                scale = min(self.zoom, self.zoom*math.sqrt(5_000_000/max(1., w*h)))
+                pm = qpixmap(self.doc[row], scale)
+                item = self.scene.addPixmap(pm)
+                item.setTransform(QTransform().scale(w/pm.width(), h/pm.height()))
+                item.setPos(x, y)
+                item.setZValue(1)
+                self.rendered[row] = item
+            except (ValueError, RuntimeError):
+                LOG.warning("Continuous reader render failed", exc_info=True)
+        self.page_label.setText(f"Стр. {self.current_row()+1}/{len(self.positions)}")
+
+
 class EditorTab(QWidget):
     def __init__(self):
         super().__init__()
@@ -976,6 +1340,11 @@ class EditorTab(QWidget):
         self.image_data = None
         self.staged_orig: QPixmap | None = None
         self.text_mode = False
+        self.shape_mode = None
+        self.shape_start = None
+        self.shape_color = QColor("#1764bd")
+        self.shape_width = 1.5
+        self.guides = False
         self.edit_ref = self.style = self.initial = None
         self._sync = False
         self._pages = OrderedDict()
@@ -1010,6 +1379,7 @@ class EditorTab(QWidget):
 
         files = strip("files")
         command(files,"Открыть…",lambda: self.open_pdf())
+        command(files,"Переименовать…",self.rename_current)
         self.documents = QListWidget()
         self.documents.setObjectName("documents")
         self.documents.setTextElideMode(Qt.ElideMiddle)
@@ -1027,14 +1397,38 @@ class EditorTab(QWidget):
         self.tbtn.setToolTip("Выберите инструмент и щёлкните на странице")
         self.tbtn.toggled.connect(self.set_text_mode)
         bar.addWidget(self.tbtn)
-        command(bar,"Картинка…",self.pick_image)
+        command(bar,"Изображение…",self.pick_image)
+        shapes = QPushButton("Фигуры")
+        shape_menu = QMenu(shapes)
+        for label, kind in (("Линия", "line"), ("Прямоугольник", "rect"),
+                            ("Эллипс", "oval"), ("Стрелка", "arrow")):
+            shape_menu.addAction(label, lambda k=kind: self.start_shape(k))
+        shape_menu.addSeparator()
+        shape_menu.addAction("Цвет и толщина…", self.shape_options)
+        shapes.setMenu(shape_menu)
+        bar.addWidget(shapes)
+        tools = QPushButton("Инструменты")
+        tools_menu = QMenu(tools)
+        for label, handler in (("Найти текст…", self.find_text),
+                               ("Заменить строку…", self.replace_text),
+                               ("Заменить исходное изображение…", self.replace_original_image),
+                               ("OCR: распознать текст…", self.ocr_page),
+                               ("OCR: поисковая копия страницы…", self.ocr_searchable),
+                               ("Сравнить PDF…", self.compare_pdf),
+                               ("Направляющие", self.toggle_guides),
+                               ("Дублировать выбранный объект", self.duplicate_object),
+                               ("Удалить содержимое области…", lambda: self.start_shape("redact")),
+                               ("Восстановить копию…", self.recover_copy)):
+            tools_menu.addAction(label, handler)
+        tools.setMenu(tools_menu)
+        bar.addWidget(tools)
         self.font_btn = command(bar,"Шрифт…",self.edit_text)
         self.font_btn.hide()
         pages = QPushButton("Страницы")
         menu = QMenu(pages)
         for label, slot in (("Повернуть влево",lambda: self.rotate(-90)),
                             ("Повернуть вправо",lambda: self.rotate(90)),
-                            ("Извлечь страницы",self.extract),("Разрезать PDF",self.split),
+                            ("Извлечь страницы",self.extract),("Разделить PDF на файлы",self.split),
                             ("Удалить страницу", self.del_page)):
             menu.addAction(label, slot)
         pages.setMenu(menu)
@@ -1141,8 +1535,16 @@ class EditorTab(QWidget):
         self.info = PageInfo()
         bottom.addWidget(self.info,1)
         command(bottom,"−",lambda: self.zoom_by(-1))
+        self.zoom_field = QSpinBox()
+        self.zoom_field.setRange(30, 600)
+        self.zoom_field.setSuffix(" %")
+        self.zoom_field.setValue(round(self.zoom * 100))
+        self.zoom_field.setKeyboardTracking(False)
+        self.zoom_field.valueChanged.connect(lambda value: self.set_zoom(value / 100))
+        bottom.addWidget(self.zoom_field)
         command(bottom,"+",lambda: self.zoom_by(1))
         command(bottom,"По ширине",self.fit_width)
+        command(bottom,"Чтение…",self.continuous_read)
         self.compact = None
         self.view.setBackgroundBrush(QColor("#cdd5df"))
         self.placeholder = QLabel("Откройте PDF или перетащите его сюда", self.view.viewport())
@@ -1152,7 +1554,13 @@ class EditorTab(QWidget):
         self.placeholder.setStyleSheet("color:#43536a")
         self.page_positions = {}
 
-        QShortcut(QKeySequence("Esc"), self, self.cancel_object)
+        QShortcut(QKeySequence("Esc"), self, self.cancel_tool)
+        QShortcut(QKeySequence.Find, self, self.find_text)
+        QShortcut(QKeySequence("Ctrl+D"), self, self.duplicate_object)
+        self.recovery_timer = QTimer(self)
+        self.recovery_timer.setInterval(60000)
+        self.recovery_timer.timeout.connect(self.write_recovery)
+        self.recovery_timer.start()
         QShortcut(QKeySequence.Save, self, self.save)
         QShortcut(QKeySequence.Undo, self, self.do_undo)
         QShortcut(QKeySequence.Redo, self, self.do_redo)
@@ -1194,6 +1602,16 @@ class EditorTab(QWidget):
         row = self.thumbs.currentRow()+delta
         if 0 <= row < self.thumbs.count():
             self.thumbs.setCurrentRow(row)
+
+    def continuous_read(self):
+        if not self._need() or not self.commit_image():
+            return
+        reader = ContinuousReader(self.doc, self.thumbs.currentRow(), self.zoom, self)
+        reader.exec()
+        row = reader.current_row()
+        reader.timer.stop()
+        reader.scene.clear()
+        self.thumbs.setCurrentRow(row)
 
     def fit_width(self):
         if self.doc:
@@ -1280,17 +1698,18 @@ class EditorTab(QWidget):
         bar.takeItem(index)
 
     def _select_page(self, row):
+        self.shape_start = None
         if self._sync:
             return
-        if self.staged and row != self.staged_row:
-            if not self.commit_image():
-                self.thumbs.setCurrentRow(self.staged_row)
-                return
+        if self.staged and row != self.staged_row and not self.commit_image():
+            self.thumbs.setCurrentRow(self.staged_row)
+            return
         if not self.staged:
             self.show_page(row)
 
     def confirm_close(self):
         if self.doc is None or (self._revision is self._saved and not self.pending()):
+            self.clear_recovery()
             return True
         box = QMessageBox(self)
         box.setWindowTitle("Несохранённые изменения")
@@ -1310,6 +1729,7 @@ class EditorTab(QWidget):
         box.setEscapeButton(cancel)
         box.exec()
         if box.clickedButton() is no:
+            self.clear_recovery()
             return True
         if box.clickedButton() is yes:
             self.save()
@@ -1333,6 +1753,7 @@ class EditorTab(QWidget):
             try:
                 doc = fitz.open(str(path))
             except Exception as e:
+                LOG.warning("Operation failed", exc_info=True)
                 QMessageBox.critical(self, "Ошибка", str(e))
                 return
             if doc.needs_pass:
@@ -1344,6 +1765,7 @@ class EditorTab(QWidget):
                     return
         try:
             if self.doc:
+                self.clear_recovery()
                 self.page_positions[self.path] = max(0,self.thumbs.currentRow())
                 self.doc.close()
             self.drop_staged()
@@ -1359,10 +1781,11 @@ class EditorTab(QWidget):
             self.refresh(self.page_positions.get(self.path,0))
             self.track_document(self.path)
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             try:
                 doc.close()
             except Exception:
-                pass
+                LOG.warning("Failed to close PDF after open error", exc_info=True)
             if self.doc is doc:
                 self.doc = None
                 self.path = None
@@ -1372,13 +1795,22 @@ class EditorTab(QWidget):
         self._pages.clear()
         self._page_bytes = 0
 
+    def _render_page(self, page, zoom=None):
+        zoom = self.zoom if zoom is None else zoom
+        ratio = min(2., max(1., self.view.devicePixelRatioF()))
+        # Avoid oversized pixmaps at high zoom.
+        ratio = min(ratio, max(1., math.sqrt(8_000_000/max(1., page.rect.width*page.rect.height*zoom*zoom))))
+        pm = qpixmap(page, zoom*ratio)
+        pm.setDevicePixelRatio(ratio)
+        return pm
+
     def _page_pixmap(self, row):
         # Кэш принадлежит только открытой версии документа.
-        key = (row, self.zoom)
+        key = (row, self.zoom, self.view.devicePixelRatioF())
         if key in self._pages:
             self._pages.move_to_end(key)
             return self._pages[key]
-        pm = qpixmap(self.doc[row], self.zoom)
+        pm = self._render_page(self.doc[row])
         limit = 24 * 1024 * 1024
         size = pm.width() * pm.height() * 4
         if size <= limit:
@@ -1438,7 +1870,7 @@ class EditorTab(QWidget):
                 scale = min(86 / max(page.rect.width, 1), 116 / max(page.rect.height, 1), 0.13)
                 self.thumbs.item(row).setIcon(QIcon(qpixmap(page, scale)))
             except Exception:
-                pass
+                LOG.warning("Thumbnail generation failed", exc_info=True)
             if time.monotonic() >= deadline:
                 break
         self._schedule_thumbs()
@@ -1451,7 +1883,7 @@ class EditorTab(QWidget):
             return
         pm = self._page_pixmap(i)
         self.scene.addPixmap(pm).setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
-        self.scene.setSceneRect(0, 0, pm.width(), pm.height())
+        self.scene.setSceneRect(0, 0, pm.deviceIndependentSize().width(), pm.deviceIndependentSize().height())
         name = self.path.name if self.path else "новый"
         self.info.setText(f"Стр. {i+1}/{len(self.doc)}  ·  {self.zoom:.0%}  ·  {name}")
 
@@ -1466,9 +1898,10 @@ class EditorTab(QWidget):
             try:
                 self.undo_stack.append((self._revision, snapshot or self.doc.tobytes(deflate=True)))
                 del self.undo_stack[:-8]
-                self.redo_stack.clear()
             except Exception:
-                pass
+                LOG.warning("Unable to record undo state after edit", exc_info=True)
+                self.undo_stack.clear()
+            self.redo_stack.clear()
 
             self._revision = object()
             self.status()
@@ -1483,6 +1916,7 @@ class EditorTab(QWidget):
         try:
             new_doc = fitz.open(stream=data, filetype="pdf")
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             self.undo_stack.pop()
             QMessageBox.warning(self, "Отмена",
                                 f"Не удалось восстановить состояние: {e}")
@@ -1491,7 +1925,10 @@ class EditorTab(QWidget):
             self.redo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
             del self.redo_stack[:-8]
         except Exception:
-            pass
+            LOG.warning("Unable to record redo state during undo", exc_info=True)
+            new_doc.close()
+            QMessageBox.warning(self, "Отмена", "Не удалось сохранить текущее состояние. Документ оставлен без изменений.")
+            return
         self.undo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
@@ -1500,7 +1937,7 @@ class EditorTab(QWidget):
         try:
             old_doc.close()
         except Exception:
-            pass
+            LOG.warning("Unable to close previous document during undo", exc_info=True)
         self.refresh(self.thumbs.currentRow())
 
     def do_redo(self):
@@ -1512,6 +1949,7 @@ class EditorTab(QWidget):
         try:
             new_doc = fitz.open(stream=data, filetype="pdf")
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             self.redo_stack.pop()
             QMessageBox.warning(self, "Повтор",
                                 f"Не удалось применить: {e}")
@@ -1520,7 +1958,10 @@ class EditorTab(QWidget):
             self.undo_stack.append((self._revision, self.doc.tobytes(deflate=True)))
             del self.undo_stack[:-8]
         except Exception:
-            pass
+            LOG.warning("Unable to record undo state during redo", exc_info=True)
+            new_doc.close()
+            QMessageBox.warning(self, "Повтор", "Не удалось сохранить текущее состояние. Документ оставлен без изменений.")
+            return
         self.redo_stack.pop()
         old_doc = self.doc
         self.doc = new_doc
@@ -1529,7 +1970,7 @@ class EditorTab(QWidget):
         try:
             old_doc.close()
         except Exception:
-            pass
+            LOG.warning("Unable to close previous document during redo", exc_info=True)
         self.refresh(self.thumbs.currentRow())
 
     def _need(self) -> bool:
@@ -1575,6 +2016,7 @@ class EditorTab(QWidget):
                 self.doc.delete_page(r)
                 deleted += 1
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             QMessageBox.critical(self, "Удалить",
                                  f"Удалено {deleted} из {len(rows)}.\n"
                                  f"{type(e).__name__}: {e}")
@@ -1614,6 +2056,7 @@ class EditorTab(QWidget):
             try:
                 src = fitz.open(f)
             except Exception as e:
+                LOG.warning("Operation failed", exc_info=True)
                 QMessageBox.warning(self, "Пропущено", f"{Path(f).name}: {e}")
                 continue
             if src.needs_pass:
@@ -1648,6 +2091,7 @@ class EditorTab(QWidget):
                 with output_file(Path(f)) as tmp:
                     nd.save(str(tmp), garbage=3, deflate=True)
         except Exception as exc:
+            LOG.warning("Operation failed", exc_info=True)
             return QMessageBox.critical(self, "Извлечение", str(exc))
         QMessageBox.information(self, "Готово", f"Сохранено страниц: {len(rows)}")
 
@@ -1663,6 +2107,7 @@ class EditorTab(QWidget):
             try:
                 parts = parse_ranges(s, len(self.doc))
             except Exception as e:
+                LOG.warning("Operation failed", exc_info=True)
                 QMessageBox.warning(self, "Диапазоны", str(e))
                 return
             d = QFileDialog.getExistingDirectory(self, "Куда сохранить части",
@@ -1682,6 +2127,7 @@ class EditorTab(QWidget):
                     with output_file(target) as tmp:
                         nd.save(str(tmp), garbage=3, deflate=True)
         except Exception as exc:
+            LOG.warning("Operation failed", exc_info=True)
             return QMessageBox.critical(self, "Разрезать", str(exc))
         QMessageBox.information(self, "Готово", f"Создано файлов: {len(parts)}")
 
@@ -1703,6 +2149,7 @@ class EditorTab(QWidget):
             pm = QPixmap()
             pm.loadFromData(data)
         except Exception as exc:
+            LOG.warning("Operation failed", exc_info=True)
             QMessageBox.warning(self, "Картинка", str(exc))
             return
         if self.staged and not self.commit_image():
@@ -1825,8 +2272,9 @@ class EditorTab(QWidget):
                 # Render a private copy so cancelling never mutates the original.
                 with fitz.open(stream=self.doc.tobytes(), filetype="pdf") as clone:
                     detach(clone[row], ref)
-                    background = qpixmap(clone[row], self.zoom)
+                    background = self._render_page(clone[row])
             except Exception as exc:
+                LOG.warning("Operation failed", exc_info=True)
                 QMessageBox.warning(self, "Объект", str(exc))
                 return True
             self.scene.clear()
@@ -1861,6 +2309,7 @@ class EditorTab(QWidget):
             put_picture(page, self.image_data, x, y, w*MM, h*MM, angle, bool(style))
             remember_layer(page, x, y, w*MM, h*MM, angle, style, self.image_data)
         except Exception as exc:
+            LOG.warning("Operation failed", exc_info=True)
             self.doc.xref_set_key(page.xref, "Contents", old)
             QMessageBox.warning(self, "Вставка", str(exc))
             return False
@@ -1870,7 +2319,358 @@ class EditorTab(QWidget):
         self.show_page(row)
         return True
 
+    def notify(self, message):
+        self.info.setText(message)
+        if isinstance(self.window(), Main):
+            self.window().statusBar().showMessage(message, 15000)
+
+    def cancel_tool(self):
+        self.shape_mode = self.shape_start = None
+        self.tbtn.setChecked(False)
+        self.cancel_object()
+        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+
+    def duplicate_object(self):
+        if not self.staged or not self.doc:
+            self.notify("Выберите надпись или изображение MiniAcro.")
+            return
+        data, pixmap, style = self.image_data, self.staged_orig, self.style
+        center = self.staged.pos()
+        width, height, angle = self.iw.value(), self.ih.value(), self.angle.value()
+        locked = self.lock_ratio.isChecked()
+        if not self.commit_image():
+            return
+        self.begin_object(data, pixmap, style)
+        self.lock_ratio.setChecked(False)
+        self.iw.setValue(width)
+        self.ih.setValue(height)
+        self.angle.setValue(angle)
+        self.lock_ratio.setChecked(locked)
+        self.staged.setPos(center + QPointF(12, 12)*self.zoom)
+        self.status()
+
+    def start_shape(self, kind):
+        if not self._need() or not self.commit_image():
+            return
+        self.tbtn.setChecked(False)
+        self.shape_mode, self.shape_start = kind, None
+        self.view.setDragMode(QGraphicsView.NoDrag)
+        self.notify("Область: укажите первую точку, затем вторую. Esc — отмена.")
+
+    def shape_options(self):
+        color = QColorDialog.getColor(self.shape_color, self)
+        if color.isValid():
+            self.shape_color = color
+        width, ok = QInputDialog.getDouble(self, "Фигуры", "Толщина (пт):",
+                                           self.shape_width, .25, 30, 2)
+        if ok:
+            self.shape_width = width
+
+    def shape_click(self, pt):
+        if not self.doc or not self.scene.sceneRect().contains(pt):
+            return
+        if self.shape_start is None:
+            self.shape_start = pt / self.zoom
+            self.notify("Область: укажите вторую точку.")
+            return
+        a, b = self.shape_start, pt / self.zoom
+        kind = self.shape_mode
+        self.cancel_tool()
+        if (a-b).manhattanLength() < 1:
+            return
+        row = self.thumbs.currentRow()
+        page = self.doc[row]
+        start = fitz.Point(a.x(), a.y()) * page.derotation_matrix
+        end = fitz.Point(b.x(), b.y()) * page.derotation_matrix
+        color = self.shape_color.getRgbF()[:3]
+        snapshot = self.doc.tobytes(deflate=True)
+        if kind == "redact":
+            if self._protected:
+                self.notify("Сначала сохраните отдельную незащищённую копию.")
+                return
+            if QMessageBox.question(self, "Удалить содержимое области",
+                    "Текст, изображения и пересекающиеся рисунки будут удалены из области. "
+                    "Это не удаляет метаданные или другие копии информации в документе. "
+                    "Продолжить?") != QMessageBox.Yes:
+                return
+            clone = fitz.open(stream=snapshot, filetype="pdf")
+            try:
+                redact_region(clone[row], start, end)
+            except (ValueError, RuntimeError) as exc:
+                clone.close()
+                QMessageBox.warning(self, "Удаление области", str(exc))
+                return
+            self.doc.close()
+            self.doc = clone
+            self._full_save = True
+            self.push_undo(snapshot)
+            self.show_page(row)
+            return
+        try:
+            draw_pdf_shape(page, kind, start, end, color, self.shape_width)
+        except (ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Фигура", str(exc))
+            return
+        self.push_undo(snapshot)
+        self.show_page(row)
+
+    def toggle_guides(self):
+        self.guides = not self.guides
+        self.view.viewport().update()
+
+    def rename_current(self):
+        if not self._need() or not self.path:
+            return
+        if self._protected or self.pending() or self._revision is not self._saved:
+            self.notify("Сначала сохраните документ. Защищённые PDF переименовывайте после закрытия.")
+            return
+        old = self.path
+        name, ok = QInputDialog.getText(self, "Переименовать PDF", "Новое имя:", text=old.stem)
+        name = name.strip()
+        if not ok or not name:
+            return
+        if ILLEGAL.search(name) or name in (".", "..") or name.endswith((".", " ")):
+            QMessageBox.warning(self, "Имя", "Введите допустимое имя без пути.")
+            return
+        target = old.with_name(name if name.lower().endswith(".pdf") else name + ".pdf")
+        if target == old:
+            return
+        row = self.thumbs.currentRow()
+        data = self.doc.tobytes()
+        self.doc.close()
+        self.doc = None
+        try:
+            apply_plan([(old, target)], None)
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.doc = fitz.open(stream=data, filetype="pdf")
+            self._full_save = True
+            QMessageBox.warning(self, "Переименование", str(exc))
+            return
+        self.rename_paths({old: target})
+        try:
+            self.doc = fitz.open(str(target))
+        except (ValueError, RuntimeError, OSError):
+            self.doc = fitz.open(stream=data, filetype="pdf")
+            self._full_save = True
+        self.refresh(row)
+        self.notify("Переименовано: " + target.name)
+
+    def find_text(self):
+        if not self._need() or not self.commit_image():
+            return
+        query, ok = QInputDialog.getText(self, "Поиск", "Текст:")
+        if not ok or not query.strip():
+            return
+        first = max(0, self.thumbs.currentRow())
+        for row in (*range(first, len(self.doc)), *range(first)):
+            page = self.doc[row]
+            hits = page.search_for(query)
+            if hits:
+                self.thumbs.setCurrentRow(row)
+                self.show_page(row)
+                for hit in hits:
+                    r = hit * page.rotation_matrix
+                    mark = self.scene.addRect(r.x0*self.zoom, r.y0*self.zoom,
+                                              r.width*self.zoom, r.height*self.zoom,
+                                              QPen(QColor("#c88500")))
+                    mark.setBrush(QColor(255, 202, 44, 80))
+                    mark.setZValue(2)
+                self.view.centerOn(hits[0].x0*self.zoom, hits[0].y0*self.zoom)
+                self.notify(f"Страница {row+1}: найдено {len(hits)}")
+                return
+        self.notify("Текст не найден.")
+
+    def replace_text(self):
+        if not self._need() or not self.commit_image():
+            return
+        old, ok = QInputDialog.getText(self, "Замена", "Точная строка на текущей странице:")
+        if not ok or not old.strip():
+            return
+        new, ok = QInputDialog.getText(self, "Замена", "Новый текст:")
+        if not ok or not new.strip():
+            return
+        row = self.thumbs.currentRow()
+        if QMessageBox.question(self, "Замена строки",
+                "Изменить одну простую строку? Шрифт будет заменён на системный шрифт или Helvetica.") != QMessageBox.Yes:
+            return
+        snapshot = self.doc.tobytes(deflate=True)
+        clone = fitz.open(stream=snapshot, filetype="pdf")
+        try:
+            replace_simple_span(clone[row], old, new)
+        except (ValueError, RuntimeError) as exc:
+            clone.close()
+            QMessageBox.warning(self, "Замена", str(exc))
+            return
+        self.doc.close()
+        self.doc = clone
+        self._full_save = True
+        self.push_undo(snapshot)
+        self.show_page(row)
+
+    def replace_original_image(self):
+        if not self._need() or not self.commit_image():
+            return
+        if self._protected:
+            self.notify("Для защищённого PDF требуется отдельная незащищённая копия.")
+            return
+        row = self.thumbs.currentRow()
+        page = self.doc[row]
+        images = [image for image in page.get_image_info(xrefs=True) if image["xref"]]
+        if not images:
+            self.notify("На странице нет доступных исходных изображений.")
+            return
+        labels = [f'{i+1}: {image["width"]}×{image["height"]} px, '
+                  f'x={image["bbox"][0]:.0f}, y={image["bbox"][1]:.0f}'
+                  for i, image in enumerate(images)]
+        label, ok = QInputDialog.getItem(self, "Заменить изображение", "Исходное изображение:",
+                                         labels, 0, False)
+        if not ok:
+            return
+        ref = images[labels.index(label)]["xref"]
+        filename, _ = QFileDialog.getOpenFileName(self, "Новое изображение", "",
+                                                    "Изображения (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if not filename:
+            return
+        snapshot = self.doc.tobytes(deflate=True)
+        clone = fitz.open(stream=snapshot, filetype="pdf")
+        try:
+            replace_unique_image(clone, row, ref, picture_bytes(filename))
+        except (ValueError, RuntimeError, OSError) as exc:
+            clone.close()
+            QMessageBox.warning(self, "Изображение", str(exc))
+            return
+        self.doc.close()
+        self.doc = clone
+        self._full_save = True
+        self.push_undo(snapshot)
+        self.show_page(row)
+
+    def ocr_page(self):
+        if not self._need() or not self.commit_image():
+            return
+        lang, ok = QInputDialog.getItem(self, "OCR", "Язык:", ["rus+eng", "eng", "rus"], 0, False)
+        if not ok:
+            return
+        try:
+            page = self.doc[self.thumbs.currentRow()]
+            textpage = page.get_textpage_ocr(language=lang, dpi=150, full=True)
+            result = page.get_text(textpage=textpage)
+        except (RuntimeError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "OCR", "Проверьте установку Tesseract и языков.\n" + str(exc))
+            return
+        self.show_report("Распознанный текст (можно скопировать)", result)
+
+    def ocr_searchable(self):
+        if not self._need() or not self.commit_image():
+            return
+        if self._protected:
+            self.notify("Для защищённых документов сначала сохраните отдельную копию.")
+            return
+        if QMessageBox.question(self, "OCR", "Создать отдельный PDF текущей страницы с "
+                "поисковым текстовым слоем? Страница станет растровой, оригинал не изменится.") != QMessageBox.Yes:
+            return
+        lang, ok = QInputDialog.getItem(self, "OCR", "Язык:", ["rus+eng", "eng", "rus"], 0, False)
+        if not ok:
+            return
+        name, _ = QFileDialog.getSaveFileName(self, "Поисковая копия", "", "PDF (*.pdf)")
+        if not name:
+            return
+        target = Path(name)
+        if target.suffix.lower() != ".pdf":
+            target = target.with_suffix(".pdf")
+        if target.exists() or (self.path and target.resolve() == self.path.resolve()):
+            QMessageBox.warning(self, "OCR", "Выберите новое имя; существующий файл не заменяется.")
+            return
+        try:
+            page = self.doc[self.thumbs.currentRow()]
+            scale = min(300/72, math.sqrt(16_000_000/max(1., page.rect.width*page.rect.height)))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            pix.set_dpi(round(scale*72), round(scale*72))
+            data = pix.pdfocr_tobytes(language=lang)
+            with target.open("xb") as file:
+                file.write(data)
+        except (RuntimeError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "OCR", "Проверьте Tesseract и языковые данные.\n" + str(exc))
+            return
+        self.notify("Поисковая копия сохранена: " + target.name)
+
+    def show_report(self, title, result):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        edit = QTextEdit()
+        edit.setPlainText(result)
+        edit.setReadOnly(True)
+        layout.addWidget(edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(640, 450)
+        dialog.exec()
+
+    def compare_pdf(self):
+        if not self._need() or not self.commit_image():
+            return
+        name, _ = QFileDialog.getOpenFileName(self, "Сравнить с PDF", "", "PDF (*.pdf)")
+        if not name:
+            return
+        try:
+            with fitz.open(name) as other:
+                result = compare_documents(self.doc, other)
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.warning(self, "Сравнение", str(exc))
+            return
+        self.show_report("Сравнение PDF", "\n".join(result) or "Различий не обнаружено.")
+
+    def recovery_dir(self):
+        return Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)) / "recovery"
+
+    def write_recovery(self):
+        # Recovery is local, never uploads or decrypts protected PDFs.
+        if (not self.doc or not self.path or self._protected or not self.isEnabled()
+                or not self.isVisible()):
+            return
+        if self._revision is self._saved:
+            self.clear_recovery()
+            return
+        try:
+            directory = self.recovery_dir()
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not getattr(self, "_recovery_file", None):
+                self._recovery_file = directory / (uuid.uuid4().hex + ".pdf")
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+                temp = Path(handle.name)
+                try:
+                    handle.write(self.doc.tobytes(deflate=True))
+                except BaseException:
+                    handle.close()
+                    temp.unlink(missing_ok=True)
+                    raise
+            try:
+                os.replace(temp, self._recovery_file)
+            finally:
+                temp.unlink(missing_ok=True)
+        except (ValueError, RuntimeError, OSError):
+            LOG.warning("Recovery snapshot failed", exc_info=True)
+
+    def clear_recovery(self):
+        path = getattr(self, "_recovery_file", None)
+        if path:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                LOG.warning("Recovery cleanup failed", exc_info=True)
+            self._recovery_file = None
+
+    def recover_copy(self):
+        name, _ = QFileDialog.getOpenFileName(self, "Восстановить отдельную копию",
+                                              str(self.recovery_dir()), "PDF (*.pdf)")
+        if name:
+            self.open_pdf(name)
+
     def set_text_mode(self, on):
+        if on:
+            self.shape_mode = self.shape_start = None
         if on and not self.commit_image():
             self.tbtn.setChecked(False)
             return
@@ -1878,6 +2678,9 @@ class EditorTab(QWidget):
         self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
 
     def canvas_click(self, pt):
+        if self.shape_mode:
+            self.shape_click(pt)
+            return
         if self.text_mode and self.doc and self.scene.sceneRect().contains(pt):
             self.tbtn.setChecked(False)
             self.edit_text(pt)
@@ -1893,7 +2696,9 @@ class EditorTab(QWidget):
     def edit_text(self, point=None):
         dlg = TextDialog(self)
         if self.style:
-            text, family, size, color = self.style
+            text, family, size, color = self.style[:4]
+            for checkbox, checked in zip(dlg.formats, self.style[4:]):
+                checkbox.setChecked(checked)
             dlg.txt.setPlainText(text)
             dlg.family.setCurrentFont(QFont(family))
             dlg.size.setValue(size)
@@ -1904,10 +2709,12 @@ class EditorTab(QWidget):
             if dlg.exec() != QDialog.Accepted or not dlg.txt.toPlainText().strip():
                 return
         style = [dlg.txt.toPlainText(), dlg.family.currentFont().family(),
-                 dlg.size.value(), dlg.color.name()]
+                 dlg.size.value(), dlg.color.name(),
+                 *(checkbox.isChecked() for checkbox in dlg.formats)]
         try:
             data, pm = self.text_preview(style)
         except Exception as exc:
+            LOG.warning("Operation failed", exc_info=True)
             QMessageBox.warning(self, "Текст", str(exc))
             return
         if self.staged:
@@ -1927,7 +2734,7 @@ class EditorTab(QWidget):
         self.set_zoom(self.zoom * (1.25 if d > 0 else 0.8))
 
     def set_zoom(self, value):
-        zoom = min(6.0, max(0.3,value))
+        zoom = min(6.0, max(0.3, value))
         if zoom == self.zoom:
             return
         item = self.staged
@@ -1935,14 +2742,19 @@ class EditorTab(QWidget):
             center = item.pos() / self.zoom
             self.scene.removeItem(item)
             self.staged = None
+        anchor = self.view.mapToScene(self.view.viewport().rect().center()) / self.zoom
         self.zoom = zoom
+        blocked = self.zoom_field.blockSignals(True)
+        self.zoom_field.setValue(round(zoom * 100))
+        self.zoom_field.blockSignals(blocked)
         self.show_page(self.thumbs.currentRow())
+        self.view.centerOn(anchor * zoom)
         if item:
             if self.edit_ref:
                 with fitz.open(stream=self.doc.tobytes(), filetype="pdf") as clone:
                     detach(clone[self.staged_row], self.edit_ref)
                     self.scene.clear()
-                    self.scene.addPixmap(qpixmap(clone[self.staged_row], zoom))
+                    self.scene.addPixmap(self._render_page(clone[self.staged_row], zoom))
             self.staged = item
             self.scene.addItem(item)
             item.setPos(center * zoom)
@@ -1960,12 +2772,14 @@ class EditorTab(QWidget):
                     and self.doc.can_save_incrementally()):
                 self.doc.saveIncr()
                 self._saved = self._revision
+                self.clear_recovery()
                 self.status()
                 msg, box = str(self.path), QMessageBox.information
             else:
                 self.save_as()
                 return
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             msg, box = f"{type(e).__name__}: {e}", QMessageBox.critical
         with FileDialogGuard():
             box(self, "Сохранено" if box is QMessageBox.information else "Ошибка", msg)
@@ -1998,8 +2812,9 @@ class EditorTab(QWidget):
 
     def _write_pdf(self, target: Path):
         try:
-            data = self.doc.tobytes(garbage=3, deflate=True)
+            data = self.doc.tobytes(garbage=4, deflate=True)
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             with FileDialogGuard():
                 QMessageBox.critical(self, "Ошибка", f"{type(e).__name__}: {e}")
             return
@@ -2007,6 +2822,7 @@ class EditorTab(QWidget):
         try:
             tmp.write_bytes(data)
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
@@ -2020,10 +2836,11 @@ class EditorTab(QWidget):
         try:
             old_doc.close()
         except Exception:
-            pass
+            LOG.warning("Failed to close document before replacing file", exc_info=True)
         try:
             os.replace(tmp, target)
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
@@ -2031,6 +2848,7 @@ class EditorTab(QWidget):
             try:
                 self.doc = fitz.open(stream=data, filetype="pdf")
             except Exception:
+                LOG.warning("Operation failed", exc_info=True)
                 self.doc = None
                 self.path = None
             self.refresh(self.thumbs.currentRow())
@@ -2040,10 +2858,12 @@ class EditorTab(QWidget):
         try:
             new_doc = fitz.open(str(target))
         except Exception:
+            LOG.warning("Operation failed", exc_info=True)
             # Файл записан, но не открывается — держим вкладку живой из снимка
             try:
                 new_doc = fitz.open(stream=data, filetype="pdf")
             except Exception as e:
+                LOG.warning("Operation failed", exc_info=True)
                 self.doc = None
                 self.path = None
                 self.refresh()
@@ -2054,6 +2874,7 @@ class EditorTab(QWidget):
                 return
         self.doc = new_doc
         self._saved = self._revision
+        self.clear_recovery()
         self.path, self.undo_stack, self.redo_stack = target, [], []
         self.track_document(target)
         self._full_save = self._protected = False
@@ -2216,6 +3037,7 @@ class RenameTab(QWidget):
                                    self.case.currentText(), self.tr.isChecked(),
                                    self.start.value())
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             self.plan = []
             self._plan_error = str(e)
         self.table.setRowCount(len(self.files))
@@ -2248,6 +3070,7 @@ class RenameTab(QWidget):
         try:
             apply_plan(self.plan, log)
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             return QMessageBox.critical(self, "Ошибка", str(e))
         mapping = dict(self.plan)
         self.files = [mapping.get(p, p) for p in self.files]
@@ -2264,6 +3087,7 @@ class RenameTab(QWidget):
             try:
                 n, skipped = undo_log(Path(f))
             except Exception as exc:
+                LOG.warning("Operation failed", exc_info=True)
                 return QMessageBox.critical(self, "Откат", str(exc))
             self.files = []
             self.preview()
@@ -2276,6 +3100,7 @@ class RenameTab(QWidget):
 def facsimile_docx(source, target):
     """Keep the original page layout for forms and scanned documents."""
     from io import BytesIO
+
     from docx import Document
     from docx.enum.section import WD_SECTION
     from docx.oxml import parse_xml
@@ -2347,11 +3172,12 @@ def source_lines(source):
 def editable_docx(source, target):
     from copy import deepcopy
     from itertools import groupby
+
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.text.run import Run
     from docx.text.paragraph import Paragraph
+    from docx.text.run import Run
     from pdf2docx import Converter
 
     converter = Converter(str(source))
@@ -2643,6 +3469,7 @@ class ConvertTab(QWidget):
                             convert_page = facsimile_docx if exact else editable_docx
                             convert_page(p, tmp)
                     except Exception as e:
+                        LOG.warning("Operation failed", exc_info=True)
                         bad += 1
                         w.log.emit(f"   ОШИБКА: {e}")
                     w.report_progress(i, n)
@@ -2676,6 +3503,7 @@ class ConvertTab(QWidget):
                             convert(str(p.resolve()), str(tmp.resolve()))
                             publish_pdf(tmp, out / (sanitize(p.stem) + ".pdf"))
                     except Exception as e:
+                        LOG.warning("Operation failed", exc_info=True)
                         bad += 1
                         w.log.emit(f"   ОШИБКА: {e}")
                     w.report_progress(i, n)
@@ -2687,6 +3515,7 @@ class ConvertTab(QWidget):
             if not exe:
                 raise RuntimeError(
                     "LibreOffice не найден. Установи его или выбери движок word.")
+            exe = str(Path(exe).resolve(strict=True))
 
             def target_of(p: Path) -> Path:
                 return out / (sanitize(p.stem) + ".pdf")
@@ -2701,7 +3530,7 @@ class ConvertTab(QWidget):
                            "--headless", "--norestore", "--convert-to", "pdf",
                            "--outdir", str(dest), *(str(p.resolve()) for p in batch)]
                     try:
-                        result = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                        result = subprocess.run(cmd, shell=False, check=False, capture_output=True, timeout=timeout,  # nosec B603 # argument list, absolute file paths, no shell
                                                 env=office_environment())
                     except subprocess.TimeoutExpired:
                         return None
@@ -2715,6 +3544,7 @@ class ConvertTab(QWidget):
                             publish_pdf(dest / (src.stem + ".pdf"), target_of(src))
                             good.append(src)
                         except Exception as exc:
+                            LOG.warning("Operation failed", exc_info=True)
                             w.log.emit(f"   {src.name}: {exc}")
                     return good
 
@@ -2767,6 +3597,7 @@ class ConvertTab(QWidget):
                                   encoding="utf-8")
                     w.log.emit(f"Полный список: {fl}")
                 except Exception as e:
+                    LOG.warning("Operation failed", exc_info=True)
                     w.log.emit(f"   (не смог записать failed_list.txt: {e})")
                 raise RuntimeError(f"Не удалось конвертировать файлов: {len(failed)} из {n}")
 
@@ -2786,7 +3617,11 @@ class ConvertTab(QWidget):
         self.eta_label.setText(msg if ok else "Ошибка")
         if getattr(self.window(), "_closing", False):
             return
-        (QMessageBox.information if ok else QMessageBox.critical)(self, "Конвертация", msg)
+        if ok:
+            if isinstance(self.window(), Main):
+                self.window().statusBar().showMessage("Конвертация: " + msg, 15000)
+        else:
+            QMessageBox.critical(self, "Конвертация", msg)
 
 
 class StampTab(QWidget):
@@ -3023,6 +3858,7 @@ class StampTab(QWidget):
         try:
             return json.loads(PRESETS_FILE.read_text(encoding="utf-8")).get("presets", {})
         except Exception:
+            LOG.debug("Optional operation failed; using fallback", exc_info=True)
             return {}
 
     def _write_presets(self, presets: dict):
@@ -3031,6 +3867,7 @@ class StampTab(QWidget):
                 json.dumps({"presets": presets}, ensure_ascii=False, indent=2),
                 encoding="utf-8")
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             QMessageBox.warning(self, "Пресеты", f"Не смог сохранить: {e}")
 
     def save_preset(self):
@@ -3184,6 +4021,7 @@ class StampTab(QWidget):
                 self._orig_rot_cache[path] = [doc[i].rotation for i in range(len(doc))]
             self.render_page()
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             QMessageBox.critical(self, "Ошибка", f"{path.name}: {e}")
             self.doc = None
             self.cur_path = None
@@ -3427,6 +4265,7 @@ class StampTab(QWidget):
                 if tmp_image:
                     Path(tmp_image).unlink(missing_ok=True)
         except Exception as exc:
+            LOG.warning("Operation failed", exc_info=True)
             QMessageBox.warning(self, "Картинка", str(exc))
             return
         positions = self.positions.copy()
@@ -3495,10 +4334,12 @@ class StampTab(QWidget):
                         ok += 1
                     finally:
                         try:
-                            doc.close()
+                            if not doc.is_closed:
+                                doc.close()
                         except Exception:
-                            pass
+                            LOG.warning("Failed to close PDF after batch image insertion", exc_info=True)
                 except Exception as e:
+                    LOG.warning("Operation failed", exc_info=True)
                     w.log.emit(f"   ОШИБКА: {e}")
                 w.report_progress(i, n)
             w.result_count.emit(ok)
@@ -3912,6 +4753,7 @@ class BatchTab(QWidget):
                         finally:
                             src.close()
                     except Exception as e:
+                        LOG.warning("Operation failed", exc_info=True)
                         w.log.emit(f"   ОШИБКА: {e}")
                     w.report_progress(i, len(files))
                 total = len(dst)
@@ -4018,6 +4860,7 @@ class BatchTab(QWidget):
                                 try:
                                     doc.subset_fonts()
                                 except Exception as e:
+                                    LOG.warning("Operation failed", exc_info=True)
                                     w.log.emit(f"   шрифты: {e}")
                             _save_as(doc, out / p.name, garbage=4,
                                      deflate=True, clean=True)
@@ -4053,10 +4896,12 @@ class BatchTab(QWidget):
                             ok += 1
                     finally:
                         try:
-                            doc.close()
+                            if not doc.is_closed:
+                                doc.close()
                         except Exception:
-                            pass
+                            LOG.warning("Failed to close PDF after batch processing", exc_info=True)
                 except Exception as e:
+                    LOG.warning("Operation failed", exc_info=True)
                     counter['num'] = first_number
                     bad += 1
                     w.log.emit(f"   ОШИБКА: {e}")
@@ -4087,6 +4932,8 @@ class BatchTab(QWidget):
         self.stop_btn.setEnabled(False)
         self.log.append(msg)
         self.eta_label.setText(msg if ok else "Ошибка")
+        if ok and isinstance(self.window(), Main):
+            self.window().statusBar().showMessage("Пакетная операция: " + msg, 15000)
 
 
 class WorkspaceTabs(QTabWidget):
@@ -4100,7 +4947,7 @@ class WorkspaceTabs(QTabWidget):
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MiniAcro Pro — редактор PDF")
+        self.setWindowTitle("MiniAcro")
         available = self.screen().availableGeometry().size()
         self.resize(QSize(1300, 860).boundedTo(available - QSize(24, 60)))
         self.setAcceptDrops(True)
@@ -4194,6 +5041,10 @@ class Main(QMainWindow):
         self.dark_cb.setChecked(SETTINGS.value("ui/dark", False, type=bool))
         self.dark_cb.toggled.connect(self.toggle_theme)
         self.statusBar().addPermanentWidget(self.dark_cb)
+        help_button = QPushButton("Справка")
+        help_button.clicked.connect(self.show_help)
+        self.statusBar().addPermanentWidget(help_button)
+        QShortcut(QKeySequence.HelpContents, self, self.show_help)
         self.statusBar().showMessage(
             "Ctrl+O   Открыть     •     Ctrl+S   Сохранить     •     Ctrl+колесо   Масштаб     •     F5   Запустить")
         QShortcut(QKeySequence("F5"), self, self._run_current)
@@ -4202,6 +5053,31 @@ class Main(QMainWindow):
         app = QApplication.instance()
         if app:
             apply_theme(app,self.dark_cb.isChecked())
+
+    def show_help(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("MiniAcro — руководство")
+        layout = QVBoxLayout(dlg)
+        content = QTextEdit()
+        content.setReadOnly(True)
+        content.setPlainText(
+            "Редактор PDF\nОткройте PDF или перетащите файл. Колесо мыши листает страницы "
+            "при достижении края. Ctrl+колесо, кнопки и поле процентов меняют масштаб.\n\n"
+            "Текст и изображения: выберите инструмент, нажмите на страницу. "
+            "После выделения доступны размеры, поворот и свойства. Фигуры: две точки на листе.\n\n"
+            "Инструменты: поиск текста, замена отдельной строки, OCR текущей страницы, сравнение "
+            "документов, направляющие и восстановление копии. Замена текста ограничена простыми строками; "
+            "OCR требует Tesseract и языковые данные.\n\n"
+            "Страницы: извлечение сохраняет один файл, разделение — несколько файлов. "
+            "Ctrl+S — сохранить, Ctrl+Z — отменить, Ctrl+F — найти, Esc — отменить инструмент.\n\n"
+            "Пакетные операции: добавьте файлы, выберите операцию и папку результата. "
+            "Для сравнения и конвертации оригиналы не изменяются.")
+        layout.addWidget(content)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        dlg.resize(620, 480)
+        dlg.exec()
 
     def update_count(self, *_):
         panel = self.panels.currentWidget()
@@ -4373,6 +5249,7 @@ class Main(QMainWindow):
         if not self.editor.confirm_close():
             e.ignore()
             return
+        self.editor.clear_recovery()
         super().closeEvent(e)
 
     def _wait_for_workers(self):
@@ -4426,6 +5303,7 @@ def selftest() -> int:
             print(f"  OK    {name}")
             passed += 1
         except Exception as e:
+            LOG.warning("Operation failed", exc_info=True)
             print(f"  FAIL  {name}  ->  {type(e).__name__}: {e}")
             failed += 1
 
@@ -4455,22 +5333,32 @@ def selftest() -> int:
     print("=== MiniAcro selftest ===")
 
     def t_sanitize():
-        assert sanitize('a:b*c?d"e<f>g|h') == "a_b_c_d_e_f_g_h"
-        assert sanitize("CON") == "_CON"
-        assert sanitize("   ") == "unnamed"
-        assert len(sanitize("x" * 500)) == 120
+        if not (sanitize('a:b*c?d"e<f>g|h') == 'a_b_c_d_e_f_g_h'):
+            raise AssertionError('sanitize(\'a:b*c?d"e<f>g|h\') == \'a_b_c_d_e_f_g_h\'')
+        if not (sanitize('CON') == '_CON'):
+            raise AssertionError("sanitize('CON') == '_CON'")
+        if not (sanitize('   ') == 'unnamed'):
+            raise AssertionError("sanitize('   ') == 'unnamed'")
+        if not (len(sanitize('x' * 500)) == 120):
+            raise AssertionError("len(sanitize('x' * 500)) == 120")
 
     def t_translit():
-        assert translit("Привет") == "Privet"
-        assert translit("Щука") == "Shchuka"
+        if not (translit('Привет') == 'Privet'):
+            raise AssertionError("translit('Привет') == 'Privet'")
+        if not (translit('Щука') == 'Shchuka'):
+            raise AssertionError("translit('Щука') == 'Shchuka'")
 
     def t_fmt_size():
-        assert fmt_size(512) == "512 B"
-        assert fmt_size(1024) == "1.0 KB"
+        if not (fmt_size(512) == '512 B'):
+            raise AssertionError("fmt_size(512) == '512 B'")
+        if not (fmt_size(1024) == '1.0 KB'):
+            raise AssertionError("fmt_size(1024) == '1.0 KB'")
 
     def t_ranges_ok():
-        assert parse_ranges("1-3,4", 10) == [[0, 1, 2], [3]]
-        assert parse_ranges("3-1", 10) == [[0, 1, 2]]
+        if not (parse_ranges('1-3,4', 10) == [[0, 1, 2], [3]]):
+            raise AssertionError("parse_ranges('1-3,4', 10) == [[0, 1, 2], [3]]")
+        if not (parse_ranges('3-1', 10) == [[0, 1, 2]]):
+            raise AssertionError("parse_ranges('3-1', 10) == [[0, 1, 2]]")
 
     def t_ranges_bad():
         for bad in ("abc", "0", "1-99", ""):
@@ -4484,16 +5372,20 @@ def selftest() -> int:
         d = fitz.open()
         pg = d.new_page()
         r = insert_text_best(pg, fitz.Point(50, 50), "Привет", 12, (0, 0, 0), None)
-        assert r is False, "должно вернуть False"
-        assert "Привет" not in pg.get_text(), "текст не должен попасть в PDF"
+        if not (r is False):
+            raise AssertionError('должно вернуть False')
+        if not ('Привет' not in pg.get_text()):
+            raise AssertionError('текст не должен попасть в PDF')
         d.close()
 
     def t_insert_ascii():
         d = fitz.open()
         pg = d.new_page()
         r = insert_text_best(pg, fitz.Point(50, 50), "Hello", 12, (0, 0, 0), None)
-        assert r is True
-        assert "Hello" in pg.get_text()
+        if not (r is True):
+            raise AssertionError('r is True')
+        if not ('Hello' in pg.get_text()):
+            raise AssertionError("'Hello' in pg.get_text()")
         d.close()
 
     def t_plan_collisions():
@@ -4502,7 +5394,8 @@ def selftest() -> int:
             b = Path(td) / "b.pdf"; b.write_bytes(b"%PDF-1.4\n")
             plan = build_plan([a, b], "same", "", "", "", "", "как есть", False, 1)
             dsts = [d for _, d in plan]
-            assert len(dsts) == 2 and len(set(dsts)) == 2, "коллизии не разведены"
+            if not (len(dsts) == 2 and len(set(dsts)) == 2):
+                raise AssertionError('коллизии не разведены')
 
     def t_plan_missing():
         with tempfile.TemporaryDirectory() as td:
@@ -4510,7 +5403,8 @@ def selftest() -> int:
             try:
                 build_plan([ghost], "{name}", "", "", "", "", "как есть", False, 1)
             except ValueError as e:
-                assert "недоступен" in str(e)
+                if not ('недоступен' in str(e)):
+                    raise AssertionError("'недоступен' in str(e)")
                 return
             raise AssertionError("ожидалась ошибка о недоступном файле")
 
@@ -4520,10 +5414,13 @@ def selftest() -> int:
             dst = Path(td) / "new.pdf"
             log = Path(td) / "log.csv"
             apply_plan([(src, dst)], log)
-            assert dst.exists() and not src.exists()
+            if not (dst.exists() and (not src.exists())):
+                raise AssertionError('dst.exists() and (not src.exists())')
             n, skip = undo_log(log)
-            assert (n, skip) == (1, 0), f"откат вернул {(n, skip)}"
-            assert src.exists() and not dst.exists()
+            if not ((n, skip) == (1, 0)):
+                raise AssertionError(f'откат вернул {(n, skip)}')
+            if not (src.exists() and (not dst.exists())):
+                raise AssertionError('src.exists() and (not dst.exists())')
 
     def t_iter_files():
         with tempfile.TemporaryDirectory() as td:
@@ -4531,15 +5428,18 @@ def selftest() -> int:
             (Path(td) / "~$tmp.pdf").write_bytes(b"x")
             (Path(td) / "y.txt").write_bytes(b"x")
             got = iter_files(Path(td), PDF_EXT)
-            assert [p.name for p in got] == ["x.pdf"]
+            if not ([p.name for p in got] == ['x.pdf']):
+                raise AssertionError("[p.name for p in got] == ['x.pdf']")
 
     def t_worker_signals():
         for sig in ("progress", "log", "finished_ok", "result_count"):
-            assert hasattr(Worker, sig), f"нет сигнала {sig}"
+            if not (hasattr(Worker, sig)):
+                raise AssertionError(f'нет сигнала {sig}')
 
     def t_text_width():
         w = text_width("Hello", 12, None)
-        assert w > 0
+        if not (w > 0):
+            raise AssertionError('w > 0')
 
     def t_del_page_last():
         global QMessageBox
@@ -4555,9 +5455,10 @@ def selftest() -> int:
             tab.del_page()
         finally:
             QMessageBox = real
-        assert len(tab.doc) == 1, "последняя страница не должна удаляться"
-        assert any("Нельзя удалить все" in m for m in stub.warned), \
-            f"нет нужного предупреждения: {stub.warned}"
+        if not (len(tab.doc) == 1):
+            raise AssertionError('последняя страница не должна удаляться')
+        if not (any('Нельзя удалить все' in m for m in stub.warned)):
+            raise AssertionError(f'нет нужного предупреждения: {stub.warned}')
         tab.doc.close()
         tab.doc = None
         tab.close()
@@ -4576,9 +5477,11 @@ def selftest() -> int:
                     tab.filter_edit.setText("нет совпадений")
                     tab.add_folder()
                     tab.add_folder()
-                    assert tab.list.count() == count and not tab.list.item(0).isHidden()
+                    if not (tab.list.count() == count and (not tab.list.item(0).isHidden())):
+                        raise AssertionError('tab.list.count() == count and (not tab.list.item(0).isHidden())')
                 tab.clear()
-                assert {p.name for p in tab.files} == {"А.PDF", "Б.DoCx", "В.doc"}
+                if not ({p.name for p in tab.files} == {'А.PDF', 'Б.DoCx', 'В.doc'}):
+                    raise AssertionError("{p.name for p in tab.files} == {'А.PDF', 'Б.DoCx', 'В.doc'}")
         tab.close()
 
     def t_batch_collisions():
@@ -4599,9 +5502,10 @@ def selftest() -> int:
                 tab.start()
             finally:
                 QMessageBox = real
-            assert any("затрут" in m for m in stub.warned), \
-                f"нет предупреждения о коллизии: {stub.warned}"
-            assert tab.worker is None, "задача не должна стартовать при коллизии"
+            if not (any('затрут' in m for m in stub.warned)):
+                raise AssertionError(f'нет предупреждения о коллизии: {stub.warned}')
+            if not (tab.worker is None):
+                raise AssertionError('задача не должна стартовать при коллизии')
         tab.close()
 
     def t_worker_interrupt():
@@ -4613,16 +5517,18 @@ def selftest() -> int:
         w = Worker(job)
         w.finished_ok.connect(lambda ok, msg: got.append((ok, msg)))
         w.start()
-        assert w.wait(5000), "воркер не завершился"
+        if not (w.wait(5000)):
+            raise AssertionError('воркер не завершился')
         for _ in range(50):
             app.processEvents()
             if got:
                 break
             time.sleep(0.01)
-        assert got, "finished_ok не пришёл"
+        if not (got):
+            raise AssertionError('finished_ok не пришёл')
         ok, msg = got[0]
-        assert ok is True and msg == "Прервано", \
-            f"ожидалось (True, 'Прервано'), got {(ok, msg)}"
+        if not (ok is True and msg == 'Прервано'):
+            raise AssertionError(f"ожидалось (True, 'Прервано'), got {(ok, msg)}")
 
     def t_rename_swap():
         with tempfile.TemporaryDirectory() as td:
@@ -4630,9 +5536,12 @@ def selftest() -> int:
             a.write_bytes(b"A")
             b.write_bytes(b"B")
             apply_plan([(a, b), (b, a)], log)
-            assert (a.read_bytes(), b.read_bytes()) == (b"B", b"A")
-            assert undo_log(log) == (2, 0)
-            assert (a.read_bytes(), b.read_bytes()) == (b"A", b"B")
+            if not ((a.read_bytes(), b.read_bytes()) == (b'B', b'A')):
+                raise AssertionError("(a.read_bytes(), b.read_bytes()) == (b'B', b'A')")
+            if not (undo_log(log) == (2, 0)):
+                raise AssertionError('undo_log(log) == (2, 0)')
+            if not ((a.read_bytes(), b.read_bytes()) == (b'A', b'B')):
+                raise AssertionError("(a.read_bytes(), b.read_bytes()) == (b'A', b'B')")
 
     def t_rename_failure():
         from unittest.mock import patch
@@ -4657,8 +5566,10 @@ def selftest() -> int:
                     pass
                 else:
                     raise AssertionError("Ожидался сбой переименования")
-            assert (a.read_bytes(), b.read_bytes()) == (b"A", b"B")
-            assert set(Path(td).iterdir()) == {a, b}
+            if not ((a.read_bytes(), b.read_bytes()) == (b'A', b'B')):
+                raise AssertionError("(a.read_bytes(), b.read_bytes()) == (b'A', b'B')")
+            if not (set(Path(td).iterdir()) == {a, b}):
+                raise AssertionError('set(Path(td).iterdir()) == {a, b}')
 
     def t_layers():
         from unittest.mock import patch
@@ -4678,20 +5589,26 @@ def selftest() -> int:
                 data, pm = tab.text_preview(style)
                 tab.begin_object(data, pm, style)
                 tab.staged.setPos(QPointF(200,200))
-                assert tab.commit_image(), "Вставка"
+                if not (tab.commit_image()):
+                    raise AssertionError('Вставка')
                 tab.do_undo()
-                assert not list(object_records(tab.doc[0]))
+                if list(object_records(tab.doc[0])):
+                    raise AssertionError('not list(object_records(tab.doc[0]))')
                 tab.do_redo()
                 tab.save()
                 tab.open_pdf(str(path))
                 tab.select_object(QPointF(200,200))
-                assert tab.style == style and not tab.pending()
+                if not (tab.style == style and (not tab.pending())):
+                    raise AssertionError('tab.style == style and (not tab.pending())')
                 tab.angle.setValue(25)
-                assert tab.pending() and tab.commit_image()
+                if not (tab.pending() and tab.commit_image()):
+                    raise AssertionError('tab.pending() and tab.commit_image()')
                 tab.save()
                 with fitz.open(str(path)) as saved:
-                    assert len(list(object_records(saved[0]))) == 1
-                    assert "KEEP" in saved[0].get_text()
+                    if not (len(list(object_records(saved[0]))) == 1):
+                        raise AssertionError('len(list(object_records(saved[0]))) == 1')
+                    if not ('KEEP' in saved[0].get_text()):
+                        raise AssertionError("'KEEP' in saved[0].get_text()")
             finally:
                 if tab.doc is not None:
                     tab.doc.close()
@@ -4699,6 +5616,7 @@ def selftest() -> int:
 
     def t_reopen():
         from unittest.mock import patch
+
         from PySide6.QtTest import QTest
         with tempfile.TemporaryDirectory() as td, patch.object(QMessageBox, "information"):
             folder = Path(td)
@@ -4710,7 +5628,8 @@ def selftest() -> int:
             logo = folder / "image.png"
             pm = QPixmap(100,50)
             pm.fill(QColor("red"))
-            assert pm.save(str(logo))
+            if not (pm.save(str(logo))):
+                raise AssertionError('pm.save(str(logo))')
             tab = EditorTab()
             tab.resize(1100,800)
             tab.show()
@@ -4731,24 +5650,31 @@ def selftest() -> int:
                     QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=view.mapFromScene(end))
                 corners = view.handles()
                 drag(corners[2], corners[2]+QPointF(40,20))
-                assert (view.handles()[0]-corners[0]).manhattanLength()<.2
-                assert tab.iw.value()>60
+                if not ((view.handles()[0] - corners[0]).manhattanLength() < 0.2):
+                    raise AssertionError('(view.handles()[0] - corners[0]).manhattanLength() < 0.2')
+                if not (tab.iw.value() > 60):
+                    raise AssertionError('tab.iw.value() > 60')
                 center = tab.staged.pos()
                 drag(view.handles()[4],center+QPointF(90,0))
-                assert abs(tab.angle.value()-90)<1
+                if not (abs(tab.angle.value() - 90) < 1):
+                    raise AssertionError('abs(tab.angle.value() - 90) < 1')
                 with patch.object(QMessageBox, "exec", answer):
                     tab.open_pdf(paths[1])
                     tab.rotate(90)
                     tab.open_pdf(paths[0])
                     tab.select_object(center)
-                    assert tab.staged and not tab.pending()
+                    if not (tab.staged and (not tab.pending())):
+                        raise AssertionError('tab.staged and (not tab.pending())')
                     tab.angle.setValue(30)
                     tab.open_pdf(paths[1])
                     tab.open_pdf(paths[0])
-                assert len(answers)==3 and tab.path==paths[0]
-                assert len(list(object_records(tab.doc[0])))==1
+                if not (len(answers) == 3 and tab.path == paths[0]):
+                    raise AssertionError('len(answers) == 3 and tab.path == paths[0]')
+                if not (len(list(object_records(tab.doc[0]))) == 1):
+                    raise AssertionError('len(list(object_records(tab.doc[0]))) == 1')
                 tab.select_object(center)
-                assert tab.angle.value()==30
+                if not (tab.angle.value() == 30):
+                    raise AssertionError('tab.angle.value() == 30')
             finally:
                 if tab.doc is not None:
                     tab.doc.close()
@@ -4772,23 +5698,30 @@ def selftest() -> int:
                 ed.rotate(90)
                 with patch.object(ed, "confirm_close", return_value=False):
                     ed.documents.setCurrentRow(0)
-                assert ed.path==paths[1] and ed.documents.currentRow()==1
+                if not (ed.path == paths[1] and ed.documents.currentRow() == 1):
+                    raise AssertionError('ed.path == paths[1] and ed.documents.currentRow() == 1')
                 with patch.object(QMessageBox,"information"):
                     ed.save()
                 ed.documents.setCurrentRow(0)
-                assert ed.thumbs.currentRow()==1 and ed.path==paths[0]
+                if not (ed.thumbs.currentRow() == 1 and ed.path == paths[0]):
+                    raise AssertionError('ed.thumbs.currentRow() == 1 and ed.path == paths[0]')
                 ed.close_document(0)
-                assert ed.path==paths[1] and ed.doc[0].rotation==90
+                if not (ed.path == paths[1] and ed.doc[0].rotation == 90):
+                    raise AssertionError('ed.path == paths[1] and ed.doc[0].rotation == 90')
                 ed.close_document(0)
-                assert ed.doc is None and not ed.documents.count()
+                if not (ed.doc is None and (not ed.documents.count())):
+                    raise AssertionError('ed.doc is None and (not ed.documents.count())')
                 win.batch.add_paths(paths)
                 win.operation.setCurrentIndex(10)
-                assert win.rename.files==paths
+                if not (win.rename.files == paths):
+                    raise AssertionError('win.rename.files == paths')
                 win.operation.setCurrentIndex(3)
-                assert win.stamp.files==paths
+                if not (win.stamp.files == paths):
+                    raise AssertionError('win.stamp.files == paths')
                 win.stamp.clear()
                 win.operation.setCurrentIndex(6)
-                assert not win.batch.files
+                if win.batch.files:
+                    raise AssertionError('not win.batch.files')
             finally:
                 for panel in (ed,win.stamp):
                     if panel.doc:
@@ -4806,8 +5739,10 @@ def selftest() -> int:
                     raise OSError("Сбой записи")
             except OSError:
                 pass
-            assert target.read_bytes() == b"old"
-            assert list(Path(td).iterdir()) == [target]
+            if not (target.read_bytes() == b'old'):
+                raise AssertionError("target.read_bytes() == b'old'")
+            if not (list(Path(td).iterdir()) == [target]):
+                raise AssertionError('list(Path(td).iterdir()) == [target]')
 
     def t_batch_pdf_names():
         from unittest.mock import patch
@@ -4819,7 +5754,8 @@ def selftest() -> int:
             stub = _MsgStub()
             with patch.dict(globals(), {"QMessageBox": stub, "remember_dir": lambda *_: None}):
                 tab.start()
-            assert tab.worker is None and any("затрут" in msg for msg in stub.warned)
+            if not (tab.worker is None and any('затрут' in msg for msg in stub.warned)):
+                raise AssertionError("tab.worker is None and any(('затрут' in msg for msg in stub.warned))")
             tab.close()
 
     check("Обмен имён и откат", t_rename_swap)
@@ -4849,21 +5785,29 @@ def selftest() -> int:
 
     def t_gui():
         win = Main()
-        assert win.batch.mode.count() == win.batch.opts.count()+1, \
-            "число операций != число страниц настроек"
-        assert win.batch.mode.count() == 11 and win.tabs.count() == 3
-        assert "картинк" in win.batch.mode.itemText(3)
+        if not (win.batch.mode.count() == win.batch.opts.count() + 1):
+            raise AssertionError('число операций != число страниц настроек')
+        if not (win.batch.mode.count() == 11 and win.tabs.count() == 3):
+            raise AssertionError('win.batch.mode.count() == 11 and win.tabs.count() == 3')
+        if not ('картинк' in win.batch.mode.itemText(3)):
+            raise AssertionError("'картинк' in win.batch.mode.itemText(3)")
         for tab in (win.convert, win.stamp, win.batch):
-            assert hasattr(tab, "eta_label"), "нет ETA"
-            assert hasattr(tab, "_update_progress"), "нет _update_progress"
+            if not (hasattr(tab, 'eta_label')):
+                raise AssertionError('нет ETA')
+            if not (hasattr(tab, '_update_progress')):
+                raise AssertionError('нет _update_progress')
         for tab in (win.rename, win.convert, win.stamp, win.batch):
-            assert hasattr(tab, "filter_edit"), "нет фильтра"
-            assert hasattr(tab, "export_list"), "нет экспорта"
+            if not (hasattr(tab, 'filter_edit')):
+                raise AssertionError('нет фильтра')
+            if not (hasattr(tab, 'export_list')):
+                raise AssertionError('нет экспорта')
         for m in ("_run_current", "_delete_selected", "_add_files_current",
                   "_remove_from_convert_list", "_remove_from_stamp_list",
                   "_remove_from_batch_list"):
-            assert hasattr(win, m), f"нет метода {m}"
-        assert hasattr(win.rename, "_preview_timer"), "нет live-превью"
+            if not (hasattr(win, m)):
+                raise AssertionError(f'нет метода {m}')
+        if not (hasattr(win.rename, '_preview_timer')):
+            raise AssertionError('нет live-превью')
         win.close()
 
     check("GUI: структура вкладок, ETA, фильтры, шорткаты", t_gui)
@@ -4879,12 +5823,12 @@ def selftest() -> int:
 def desktop_check(app, win):
     """Проверка собранной программы с настоящим окном и временным документом."""
     from docx import Document
-
     from PIL import Image
 
     app.processEvents()
     print("Qt:", app.platformName(), "OS:", platform.platform())
-    assert win.isVisible() and win.tabs.count() == 3 and not win.grab().isNull()
+    if not (win.isVisible() and win.tabs.count() == 3 and (not win.grab().isNull())):
+        raise AssertionError('win.isVisible() and win.tabs.count() == 3 and (not win.grab().isNull())')
     with tempfile.TemporaryDirectory() as td:
         folder = Path(td)
         path = folder / "Тест запуска.pdf"
@@ -4894,25 +5838,32 @@ def desktop_check(app, win):
             pdf.save(str(path))
         try:
             win.editor.open_pdf(str(path))
-            assert win.editor.doc is not None and win.editor.thumbs.count() == 1
+            if not (win.editor.doc is not None and win.editor.thumbs.count() == 1):
+                raise AssertionError('win.editor.doc is not None and win.editor.thumbs.count() == 1')
             win.editor.rotate(90)
-            assert win.editor.doc[0].rotation == 90
+            if not (win.editor.doc[0].rotation == 90):
+                raise AssertionError('win.editor.doc[0].rotation == 90')
             win.editor.do_undo()
-            assert win.editor.doc[0].rotation == 0
+            if not (win.editor.doc[0].rotation == 0):
+                raise AssertionError('win.editor.doc[0].rotation == 0')
             win.editor.do_redo()
-            assert win.editor.doc[0].rotation == 90
+            if not (win.editor.doc[0].rotation == 90):
+                raise AssertionError('win.editor.doc[0].rotation == 90')
         finally:
             if win.editor.doc is not None:
                 win.editor.doc.close()
                 win.editor.doc = None
         image = folder / "image.png"
         Image.new("RGB", (40, 20), "red").save(image)
-        assert image_ratio(str(image)) == 0.5
+        if not (image_ratio(str(image)) == 0.5):
+            raise AssertionError('image_ratio(str(image)) == 0.5')
         target = folder / "Тест.docx"
         editable_docx(path, target)
-        assert "MiniAcro" in Document(target)._element.xml
+        if not ('MiniAcro' in Document(target)._element.xml):
+            raise AssertionError("'MiniAcro' in Document(target)._element.xml")
         facsimile_docx(path, target)
-        assert len(Document(target)._element.xpath("//wp:anchor")) == 1
+        if not (len(Document(target)._element.xpath('//wp:anchor')) == 1):
+            raise AssertionError("len(Document(target)._element.xpath('//wp:anchor')) == 1")
     win.close()
     print("PASS: native window, PDF, rotation, undo/redo, image and DOCX")
     return 0

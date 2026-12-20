@@ -909,7 +909,112 @@ class ImageItem(QGraphicsPixmapItem):
         self.setZValue(10)
 
 
+def page_detail(page, zoom, dpr, visible):
+    """Render a page-local viewport, aligned to physical pixel boundaries."""
+    import cv2
+    import numpy as np
+
+    scale = zoom*dpr
+    left = max(0, math.floor(visible.left()*dpr)-4)
+    top = max(0, math.floor(visible.top()*dpr)-4)
+    right = min(math.ceil(page.rect.width*scale), math.ceil(visible.right()*dpr)+4)
+    bottom = min(math.ceil(page.rect.height*scale), math.ceil(visible.bottom()*dpr)+4)
+    area = (right-left)*(bottom-top)
+    if right <= left or bottom <= top or area > 12_000_000:
+        return None
+    factor = 2 if area <= 1_800_000 else 1
+    clip = fitz.Rect(left/scale, top/scale, right/scale, bottom/scale)
+    matrix = fitz.Matrix(scale*factor, scale*factor)
+    pix = page.get_pixmap(matrix=matrix, clip=clip, colorspace=fitz.csRGB, alpha=False)
+    if not pix.width or not pix.height:
+        return None
+    x, y = pix.x/factor, pix.y/factor
+    pixels = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+    if factor == 2:
+        if pix.height % 2 or pix.width % 2:
+            pixels = cv2.copyMakeBorder(pixels, 0, pix.height % 2, 0, pix.width % 2,
+                                        cv2.BORDER_REPLICATE)
+        pixels = cv2.resize(pixels, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+    if area <= 5_000_000:
+        strength = .65 if factor == 2 else .35
+        blurred = cv2.GaussianBlur(pixels, (3, 3), .75)
+        pixels = cv2.addWeighted(pixels, 1+strength, blurred, -strength, 0)
+    qt = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0], QImage.Format_RGB888)
+    result = QPixmap.fromImage(qt.convertToFormat(QImage.Format_RGB32))
+    result.setDevicePixelRatio(dpr)
+    return result, QPointF(x/dpr, y/dpr)
+
+
+class DetailLayer:
+    """Keep the fast page preview during navigation, refine only settled views."""
+    def __init__(self, owner):
+        self.owner = owner
+        self.enabled = True
+        self.timer = QTimer(owner)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.refresh)
+        for bar in (owner.view.horizontalScrollBar(), owner.view.verticalScrollBar()):
+            bar.valueChanged.connect(self.schedule)
+            bar.rangeChanged.connect(self.schedule)
+        owner.view.viewport_changed.connect(self.schedule)
+
+    def schedule(self, *_):
+        if self.enabled:
+            self.timer.start(110)
+
+    def clear(self):
+        for item in self.owner.scene.items():
+            if item.zValue() == 1.5:
+                self.owner.scene.removeItem(item)
+
+    def toggle(self, enabled):
+        self.enabled = enabled
+        self.clear()
+        self.schedule()
+
+    def refresh(self):
+        owner = self.owner
+        if not self.enabled or not owner.isVisible() or not owner.isEnabled():
+            return
+        if owner.doc is None or owner.doc.is_closed or getattr(owner, "edit_ref", None):
+            return
+        view = owner.view
+        if not view.transform().isIdentity():
+            return
+        visible = view.mapToScene(view.viewport().rect()).boundingRect()
+        self.clear()
+        if isinstance(owner, EditorTab):
+            row = owner.thumbs.currentRow()
+            if row < 0 or not hasattr(owner, "page_bounds"):
+                return
+            pages = {row: owner.page_bounds, **owner.neighbors}
+        else:
+            pages = {i: item.sceneBoundingRect() for i, item in owner.rendered.items()}
+        for index, bounds in pages.items():
+            region = visible.intersected(bounds)
+            if region.isEmpty() or not 0 <= index < len(owner.doc):
+                continue
+            region.translate(-bounds.topLeft())
+            try:
+                patch = page_detail(owner.doc[index], owner.zoom, view.devicePixelRatioF(), region)
+                if patch:
+                    pm, offset = patch
+                    item = owner.scene.addPixmap(pm)
+                    item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
+                    item.setPos(bounds.topLeft()+offset)
+                    item.setZValue(1.5)
+                    item.setAcceptedMouseButtons(Qt.NoButton)
+            except Exception:
+                LOG.warning("PDF detail render failed", exc_info=True)
+
+
 class PageView(QGraphicsView):
+    viewport_changed = Signal()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewport_changed.emit()
+
     clicked = Signal(QPointF)
     zoom_delta = Signal(int)
     dragged = Signal(QPointF)
@@ -1365,6 +1470,7 @@ class ContinuousReader(QDialog):
         self.view.horizontalScrollBar().valueChanged.connect(self.schedule)
         self.view.viewport_changed.connect(self.schedule)
         self.view.zoom_request.connect(self.zoom_by)
+        self.detail = DetailLayer(self)
         root = QVBoxLayout(self)
         root.addWidget(self.view, 1)
         bottom = QHBoxLayout()
@@ -1454,6 +1560,7 @@ class ContinuousReader(QDialog):
                 self.rendered[row] = item
             except (ValueError, RuntimeError):
                 LOG.warning("Continuous reader render failed", exc_info=True)
+        self.detail.schedule()
         self.page_label.setText(f"Стр. {self.current_row()+1}/{len(self.positions)}")
 
 
@@ -1647,6 +1754,12 @@ class EditorTab(QWidget):
         self.animation.setDuration(125)
         self.animation.valueChanged.connect(lambda t: self.view.setTransform(QTransform().scale(t, t)))
         self.view.zoom_delta.connect(self.animated_zoom)
+        self.detail = DetailLayer(self)
+        self.animation.finished.connect(self.detail.schedule)
+        quality = menu.addAction("Повышенная чёткость")
+        quality.setCheckable(True)
+        quality.setChecked(True)
+        quality.toggled.connect(self.detail.toggle)
         self.work = QHBoxLayout()
         self.work.setSpacing(0)
         sidebar = QWidget()
@@ -1753,6 +1866,7 @@ class EditorTab(QWidget):
             self.view.verticalScrollBar().setValue(0)
 
     def layout_neighbors(self, row):
+        self.detail.schedule()
         self.neighbors = {}
         if not self.flow or not self.doc:
             return
@@ -1802,10 +1916,13 @@ class EditorTab(QWidget):
         if not self._need() or not self.commit_image():
             return
         reader = ContinuousReader(self.doc, self.thumbs.currentRow(), self.zoom, self)
+        reader.detail.toggle(self.detail.enabled)
         reader.exec()
         row = reader.current_row()
         reader.timer.stop()
+        reader.detail.timer.stop()
         reader.scene.clear()
+        reader.deleteLater()
         self.thumbs.setCurrentRow(row)
 
     def fit_width(self):
@@ -1996,7 +2113,7 @@ class EditorTab(QWidget):
         zoom = self.zoom if zoom is None else zoom
         ratio = min(2., max(1., self.view.devicePixelRatioF()))
         # Avoid oversized pixmaps at high zoom.
-        ratio = min(ratio, max(1., math.sqrt(8_000_000/max(1., page.rect.width*page.rect.height*zoom*zoom))))
+        ratio = min(ratio, math.sqrt(8_000_000/max(1., page.rect.width*page.rect.height*zoom*zoom)))
         pm = qpixmap(page, zoom*ratio)
         pm.setDevicePixelRatio(ratio)
         return pm
@@ -2039,9 +2156,11 @@ class EditorTab(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._schedule_thumbs()
+        self.detail.schedule()
 
     def hideEvent(self, event):
         self._thumb_timer.stop()
+        self.detail.timer.stop()
         super().hideEvent(event)
 
     def _schedule_thumbs(self):
@@ -2079,8 +2198,11 @@ class EditorTab(QWidget):
             self.info.setText("Файл не открыт")
             return
         pm = self._page_pixmap(i)
-        self.scene.addPixmap(pm).setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
-        self.scene.setSceneRect(0, 0, pm.deviceIndependentSize().width(), pm.deviceIndependentSize().height())
+        base = self.scene.addPixmap(pm)
+        base.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
+        base.setTransformationMode(Qt.SmoothTransformation)
+        rect = self.doc[i].rect
+        self.scene.setSceneRect(0, 0, rect.width*self.zoom, rect.height*self.zoom)
         self.page_bounds = self.scene.sceneRect()
         self.layout_neighbors(i)
         name = self.path.name if self.path else "новый"
@@ -2477,7 +2599,7 @@ class EditorTab(QWidget):
                 QMessageBox.warning(self, "Объект", str(exc))
                 return True
             self.scene.clear()
-            self.scene.addPixmap(background)
+            self.scene.addPixmap(background).setTransformationMode(Qt.SmoothTransformation)
             self.layout_neighbors(row)
             self.begin_object(data, pm, style)
             self.edit_ref = ref
@@ -5376,6 +5498,7 @@ class Main(QMainWindow):
         content.setPlainText(
             "Редактор PDF\nОткройте PDF или перетащите файл. Колесо мыши листает страницы "
             "при достижении края. Ctrl+колесо, кнопки и поле процентов меняют масштаб.\n\n"
+            "Страницы → Повышенная чёткость: после прокрутки уточняется видимая часть листа. Для сканов качество зависит от оригинала.\n\n"
             "Текст и изображения: выберите инструмент, нажмите на страницу. "
             "После выделения доступны размеры, поворот и свойства. Фигуры: две точки на листе. Для изменения размера и цвета откройте «Фигуры → Изменить фигуру».\nДвойной щелчок по строке открывает её для замены. В меню «Страницы» можно включить непрерывную прокрутку.\n\n"
             "Инструменты: поиск текста, замена фрагмента строки, OCR всего PDF или выбранных страниц, сравнение "
@@ -5449,6 +5572,7 @@ class Main(QMainWindow):
         for i in range(self.tabs.count()):
             self.tabs.setTabEnabled(i, self.tabs.widget(i) is active or (i == 1 and active is self.panels.currentWidget()))
         self.editor._thumb_timer.stop()
+        self.editor.detail.timer.stop()
         self.rename._preview_timer.stop()
         active.worker.finished.connect(self._job_finished)
 
@@ -5460,6 +5584,7 @@ class Main(QMainWindow):
         for i in range(self.tabs.count()):
             self.tabs.setTabEnabled(i, True)
         self.editor._schedule_thumbs()
+        self.editor.detail.schedule()
         if self.rename.files:
             self.rename._schedule_preview()
 

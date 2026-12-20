@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, chdir
 from datetime import datetime
 from pathlib import Path
 
@@ -766,17 +766,27 @@ def run_ocr_process(channel, source, rows, language, output, retry=False):
                 source.close()
             source = source_bytes
         doc = fitz.open(stream=source, filetype="pdf") if isinstance(source, bytes) else fitz.open(source)
-        with doc:
+        # Only the isolated worker changes directory. Python handles Unicode
+        # paths on Windows, while the native OCR library gets a short ASCII path.
+        if output:
+            output = Path(output).resolve()
+        models = Path(ocr_data(language)).resolve()
+        os.environ["TESSDATA_PREFIX"] = "."
+        with doc, chdir(models):
             if output:
-                searchable_copy(doc, rows, output, language, progress)
+                searchable_copy(doc, rows, output, language, progress, tessdata=".")
             else:
                 progress(0)
-                words = page_words(doc[rows[0]], language, max_dpi=180 if retry else 300)
+                words = page_words(doc[rows[0]], language, max_dpi=180 if retry else 300, tessdata=".")
                 for i in range(0, len(words), 64):
                     send("words", [(list(box), value, span) for box, value, span in words[i:i+64]])
         send("done", None)
     except (RuntimeError, ValueError, OSError, MemoryError, IndexError, EOFError, fitz.mupdf.FzErrorBase, TypeError) as exc:
-        send("error", f"{type(exc).__name__}: {exc}")
+        if "language initialisation failed" in str(exc).lower():
+            send("error", f"Не удалось загрузить языки OCR ({language}). Проверьте файлы "
+                 f".traineddata в папке {models}. Распакуйте весь архив в новую папку.")
+        else:
+            send("error", f"{type(exc).__name__}: {exc}")
     finally:
         channel.close()
 
@@ -925,14 +935,14 @@ class OcrTask:
             self.folder.cleanup()
 
 
-def page_words(page, language=None, *, max_dpi=300):
+def page_words(page, language=None, *, max_dpi=300, tessdata=None):
     """Return display-independent boxes; never identify a word by its string alone."""
     if language:
         dpi = min(max_dpi, int(72*math.sqrt(10_000_000/max(1., page.rect.get_area()))))
         if dpi < 1:
             raise ValueError("Слишком большой формат страницы для OCR.")
         layer = page.get_textpage_ocr(language=language, dpi=dpi,
-                                      full=True, tessdata=ocr_data(language))
+                                      full=True, tessdata=tessdata or ocr_data(language))
         native = page_words(page)
         indexed = {}
         for record in native:
@@ -2223,7 +2233,7 @@ class WhiteoutDialog(QDialog):
 
 
 
-def searchable_copy(doc, rows, target, language, progress, *, recognize=None):
+def searchable_copy(doc, rows, target, language, progress, *, recognize=None, tessdata=None):
     """Write one page at a time and publish only a complete, verified PDF."""
     with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         scratch = Path(folder) / "ocr.pdf"
@@ -2236,7 +2246,7 @@ def searchable_copy(doc, rows, target, language, progress, *, recognize=None):
                 pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                 dpi = max(1, round(scale*72))
                 pix.set_dpi(dpi, dpi)
-                data = recognize(pix, language) if recognize else pix.pdfocr_tobytes(language=language, tessdata=ocr_data(language))
+                data = recognize(pix, language) if recognize else pix.pdfocr_tobytes(language=language, tessdata=tessdata or ocr_data(language))
                 del pix
                 with fitz.open(stream=data, filetype="pdf") as layer:
                     if len(layer) != 1:
@@ -8113,11 +8123,13 @@ def desktop_check(app, win):
     if getattr(sys, "frozen", False):
         with fitz.open() as sample:
             page = sample.new_page(width=340, height=100)
-            page.insert_text((20, 60), "MINIACRO TEST", fontsize=30)
-            layer = page.get_textpage_ocr(language="rus+eng", tessdata=ocr_data("rus+eng"),
-                                          dpi=180, full=True)
-            if "TEST" not in page.get_text(textpage=layer):
-                raise RuntimeError("Bundled OCR smoke test failed")
+            writer = fitz.TextWriter(page.rect)
+            writer.append((20, 60), "ПРОТОКОЛ 12345", font=fitz.Font("cjk"), fontsize=24)
+            writer.write_text(page)
+            russian = page.get_pixmap(dpi=240).tobytes()
+            sample.delete_page(0)
+            page = sample.new_page(width=340, height=100)
+            page.insert_image(page.rect, stream=russian)
             numbers = sample.new_page(width=340, height=100)
             numbers.insert_text((30, 60), "123 123 123", fontsize=30)
             bitmap = numbers.get_pixmap(matrix=fitz.Matrix(3, 3)).tobytes()
@@ -8125,18 +8137,19 @@ def desktop_check(app, win):
             scan.insert_image(scan.rect, stream=bitmap)
             probe = EditorTab()
             probe.doc = sample
-            probe.refresh(2)
-            probe.ocr_page()
-            deadline = time.monotonic()+45
-            while probe.ocr_task and time.monotonic() < deadline:
-                app.processEvents()
-                time.sleep(.02)
-            probe.stop_ocr(None)
-            words = probe.ocr_words
+            for row, expected in ((0, ["ПРОТОКОЛ", "12345"]), (2, ["123"]*3)):
+                probe.refresh(row)
+                probe.ocr_page()
+                deadline = time.monotonic()+40
+                while probe.ocr_task and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(.02)
+                probe.stop_ocr(None)
+                words = probe.ocr_words
+                if [w[1] for w in words] != expected:
+                    raise RuntimeError(f"Bundled OCR failed on scan {row}")
             probe.doc = None
             probe.deleteLater()
-            if [w[1] for w in words] != ["123"]*3:
-                raise RuntimeError("OCR did not locate repeated numbers")
             change_word(scan, words[1], "555", words)
             if "555" not in scan.get_text():
                 raise RuntimeError("Cannot replace recognized number")

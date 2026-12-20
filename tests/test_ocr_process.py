@@ -206,3 +206,33 @@ def test_retry_crash_from_snapshot(editor, monkeypatch):
     wait_until(lambda: not editor.ocr_task)
     assert not editor.errors
     assert "PAGE" in [w[1] for w in editor.ocr_words]
+
+
+def narrow_path_worker(*args):
+    original = fitz.Page.get_textpage_ocr
+
+    def recognize(page, **kwargs):
+        if not kwargs["tessdata"].isascii():
+            raise RuntimeError("Tesseract language initialisation failed")
+        return original(page, **kwargs)
+
+    fitz.Page.get_textpage_ocr = recognize
+    m.run_ocr_process(*args)
+
+
+def test_long_unicode_model_path(editor, tmp_path, monkeypatch):
+    import shutil
+    try:
+        models = Path(m.ocr_data("rus+eng"))
+    except RuntimeError:
+        pytest.skip("Bundled data checked by desktop build")
+    root = tmp_path / ("Языки распознавания " * 4 + "OCR") / "tessdata"
+    root.mkdir(parents=True)
+    for code in ("rus", "eng"):
+        shutil.copyfile(models / (code + ".traineddata"), root / (code + ".traineddata"))
+    monkeypatch.setenv("TESSDATA_PREFIX", str(root))
+    monkeypatch.setattr(m, "run_ocr_process", narrow_path_worker)
+    editor.ocr_page()
+    wait_until(lambda: not editor.ocr_task)
+    assert not editor.errors
+    assert "1" in [w[1] for w in editor.ocr_words]

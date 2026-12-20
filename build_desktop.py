@@ -54,7 +54,7 @@ def main():
     out.mkdir(exist_ok=True)
     name = str(out / ("MiniAcro-" + target))
     with tempfile.TemporaryDirectory() as td:
-        folder = Path(td) / "MiniAcro Test"
+        folder = Path(td) / "Проверка MiniAcro"
         folder.mkdir()
         if os_name == "Darwin":
             archive = name + ".zip"

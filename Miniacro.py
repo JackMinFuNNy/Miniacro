@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2.0.0-preview
 Вкладки: редактор PDF, пакетные операции, конвертация.
 Зависимости:
     pip install PySide6 PyMuPDF
@@ -801,6 +800,8 @@ def lettering(style):
     text, family, size, color = style[:4]
     if not 4 <= size <= 200 or len(text) > 20000 or not text.strip():
         raise ValueError("Проверьте размер и длину надписи")
+    if sys.platform == "win32" and family.casefold() in {"sans", "sans-serif"}:
+        family = "Arial"
     font = QFont(family)
     font.setPixelSize(size * 4)
     if len(style) >= 7:
@@ -827,7 +828,34 @@ def lettering(style):
         painter.drawText(QPointF(size*2, size + metrics.ascent() + n*metrics.lineSpacing()), line)
     painter.end()
     del writer
-    return bytes(buf.data())
+    data = bytes(buf.data())
+    baselines = [(size + metrics.ascent() + n*metrics.lineSpacing())/4 for n in range(len(lines))]
+    return ensure_label_text(data, lines, baselines, size)
+
+
+def ensure_label_text(data, lines, baselines, size):
+    """Qt may export outlined glyphs. Preserve their appearance and restore search."""
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        page = doc[0]
+        if page.get_text().strip():
+            return data
+        if not page.get_drawings():
+            raise ValueError("Шрифт не отобразился. Выберите другой шрифт.")
+        path = find_font()
+        font = fitz.Font(fontfile=path) if path else fitz.Font("helv")
+        for line, y in zip(lines, baselines):
+            if not line.strip():
+                continue
+            if any(not font.has_glyph(ord(c)) for c in line):
+                raise ValueError("Нет шрифта для текстового слоя. Выберите другой шрифт.")
+            x = size/2
+            pt = min(size, (page.rect.width-x)/font.text_length(line, fontsize=1),
+                     y/font.ascender, (page.rect.height-y)/-font.descender)
+            page.insert_text((x, y), line, fontsize=pt, render_mode=3,
+                             fontname="SearchText" if path else "helv", fontfile=path)
+        if not page.get_text().strip():
+            raise ValueError("Не удалось сохранить текстовый слой.")
+        return doc.tobytes(deflate=True)
 
 
 def remember_layer(page, x, y, w, h, angle, style, data, src=None):
@@ -4919,7 +4947,7 @@ class WorkspaceTabs(QTabWidget):
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MiniAcro Pro — редактор PDF")
+        self.setWindowTitle("MiniAcro")
         available = self.screen().availableGeometry().size()
         self.resize(QSize(1300, 860).boundedTo(available - QSize(24, 60)))
         self.setAcceptDrops(True)

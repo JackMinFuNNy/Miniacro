@@ -201,3 +201,23 @@ def test_replace_unique_image(tmp_path):
         pdf.new_page().insert_image(fitz.Rect(20, 20, 80, 80), xref=ref)
         with pytest.raises(ValueError):
             m.replace_unique_image(pdf, 0, ref, first.read_bytes())
+
+
+def test_outlined_label_search_layer():
+    with fitz.open() as doc:
+        page = doc.new_page(width=120, height=28)
+        page.draw_rect((5, 5, 50, 20), fill=(0, 0, 1))
+        pixels = page.get_pixmap().digest
+        data = m.ensure_label_text(doc.tobytes(), ["Hello"], [18], 14)
+    with fitz.open(stream=data, filetype="pdf") as result:
+        assert result[0].get_text().strip() == "Hello"
+        assert result[0].get_pixmap().digest == pixels
+
+
+def test_formatted_cyrillic_roundtrip(qt):
+    if not m.find_font():
+        pytest.skip("No Cyrillic system font")
+    data = m.lettering(["Привет", "Sans", 14, "#124dcc", True, True, True])
+    with fitz.open(stream=data, filetype="pdf") as pdf:
+        assert pdf[0].get_text().strip() == "Привет"
+        assert not pdf[0].get_images()

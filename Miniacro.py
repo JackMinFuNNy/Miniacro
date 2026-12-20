@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import csv
+import itertools
 import json
 import logging
 import math
@@ -720,6 +721,14 @@ def publish_conversion(tmp, target):
 
 
 def conversion_error(error):
+    if isinstance(error, FileNotFoundError):
+        return f"Файл не найден: {error.filename or error}. Проверьте путь и установку конвертера."
+    if isinstance(error, OSError) and error.errno == 28:
+        return "Недостаточно места на диске для результата или временной копии."
+    if getattr(error, "winerror", None) in (32, 33):
+        return f"Файл занят: {error.filename or error}. Закройте его в другой программе и повторите."
+    if getattr(error, "hresult", None) in (-2147024891, 0x80070005):
+        return f"Word отказал в доступе. Проверьте права на документ и папку результата. {error}"
     if isinstance(error, PermissionError):
         return (f"Нет доступа к {error.filename or 'файлу'}. Закройте документ в Word или PDF-просмотрщике "
                 "и выберите доступную папку результата.")
@@ -1208,6 +1217,9 @@ class PageView(QGraphicsView):
                 self.owner.cursor_pt = pos
                 self.owner.shape_click(pos)
             return
+        if e.button() == Qt.LeftButton and isinstance(self.owner, EditorTab) and self.owner.shape_drag:
+            self.owner.drag_shape(self.mapToScene(e.position().toPoint()), True)
+            return
         if self.gesture:
             self.gesture = None
             self.viewport().update()
@@ -1216,6 +1228,7 @@ class PageView(QGraphicsView):
 
     def mouseDoubleClickEvent(self, e):
         if isinstance(self.owner, EditorTab) and self.owner.selected_shape:
+            self.owner.shape_drag = self.owner.drag_points = None
             self.owner.edit_shape()
             return
         if isinstance(self.owner, EditorTab) and not self.owner.staged:
@@ -1229,6 +1242,9 @@ class PageView(QGraphicsView):
         super().mouseDoubleClickEvent(e)
 
     def mouseMoveEvent(self, e):
+        if isinstance(self.owner, EditorTab) and self.owner.shape_drag:
+            self.owner.drag_shape(self.mapToScene(e.position().toPoint()))
+            return
         if isinstance(self.owner, EditorTab) and (self.owner.shape_mode or self.owner.text_mode):
             self.owner.cursor_pt = self.mapToScene(e.position().toPoint())
             self.viewport().update()
@@ -1281,7 +1297,7 @@ class PageView(QGraphicsView):
             if (isinstance(self.owner, EditorTab) and not self.owner.text_mode
                     and self.owner.select_object(pos)):
                 return
-            if isinstance(self.owner, EditorTab) and self.owner.select_shape(pos):
+            if isinstance(self.owner, EditorTab) and self.owner.begin_shape_drag(pos):
                 return
             self.clicked.emit(pos)
         super().mousePressEvent(e)
@@ -1408,6 +1424,129 @@ def draw_pdf_shape(page, kind, start, end, color, width, opacity=1.):
     page.parent.xref_set_key(ref, "MiniAcroShape", fitz.get_pdf_str(json.dumps(record)))
 
 
+def rewrite_base_text(page):
+    # MuPDF coalesces streams during redaction. Preserve independent MiniAcro layers.
+    doc = page.parent
+    layers = {record[0] for record in shape_records(page)}
+    layers.update(record[0] for record in object_records(page))
+    refs = page.get_contents()
+    if layers:
+        resources = doc.xref_get_key(page.xref, "Resources")[1]
+        doc.xref_set_key(page.xref, "Contents",
+                         "[" + " ".join(f"{r} 0 R" for r in refs if r not in layers) + "]")
+    page.apply_redactions(images=0, graphics=0, text=0)
+    if layers:
+        if resources != "null":
+            doc.xref_set_key(page.xref, "Resources", resources)
+        merged = page.get_contents() + [r for r in refs if r in layers]
+        doc.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{r} 0 R" for r in merged) + "]")
+
+
+def text_group(page, pos):
+    """Only join consecutive, identically styled lines in a single PDF block."""
+    blocks = page.get_text("dict", flags=0)["blocks"]
+    hits = [(block, line, span) for block in blocks for line in block.get("lines", [])
+            for span in line["spans"] if pos in fitz.Rect(span["bbox"])]
+    if not hits or page.rotation:
+        raise ValueError("Выберите горизонтальный текст на неповёрнутой странице.")
+    block, line, span = min(hits, key=lambda hit: abs(hit[2]["origin"][1]-pos.y-hit[2]["size"]*.3))
+    if line["dir"] != (1., 0.):
+        raise ValueError("Редактирование наклонного текста не поддерживается.")
+    lines = block["lines"]
+    group = [span]
+    if all(len(item["spans"]) == 1 and item["dir"] == (1., 0.) for item in lines):
+        parts = [item["spans"][0] for item in lines]
+        if all(all(item[k] == span[k] for k in ("font", "size", "color", "flags"))
+               and abs(item["origin"][0]-span["origin"][0]) < 1 for item in parts) and all(
+                .9*span["size"] <= b["origin"][1]-a["origin"][1] <= 1.65*span["size"]
+                for a, b in itertools.pairwise(parts)):
+            group = parts
+    others = [fitz.Rect(s["bbox"]) for b in blocks for ln in b.get("lines", [])
+              for s in ln["spans"] if all(s is not member for member in group)]
+    return group, others
+
+
+def reflow_text(page, pos, value):
+    group, others = text_group(page, pos)
+    if not value.strip() or len(value) > 8000 or any(not c.isprintable() and c != "\n" for c in value):
+        raise ValueError("Введите печатный текст до 8000 символов.")
+    source = group[0]
+    boxes = [fitz.Rect(s["bbox"]) for s in group]
+    if any(box.intersects(other) for other in others for box in boxes):
+        raise ValueError("Исходный текст пересекается с соседней строкой.")
+    x, y = source["origin"]
+    size = source["size"]
+    step = (group[-1]["origin"][1]-y)/(len(group)-1) if len(group)>1 else size*1.35
+    font, resource, data, fallback = replacement_font(page, source, value.replace("\n", " "))
+    if any(not font.has_glyph(ord(c)) for c in value if c != "\n"):
+        raise ValueError("В шрифте отсутствуют символы.")
+    right = page.rect.x1 - 2
+    bottom = page.rect.y1
+    original = fitz.Rect(boxes[0])
+    for box in boxes[1:]:
+        original |= box
+    if len(group) > 1:
+        right = min(right, original.x1 + 1)
+    for box in others:
+        if box.x0 >= original.x1 and box.y0 < original.y1 and box.y1 > original.y0:
+            right = min(right, box.x0-1)
+    obstacles = []
+    for drawing in page.get_drawings():
+        for segment in drawing["items"]:
+            if segment[0] == "re":
+                box = segment[1]
+                if box.contains(original):
+                    right, bottom = min(right, box.x1-1), min(bottom, box.y1-1)
+                else:
+                    obstacles.append(box)
+            elif segment[0] == "l":
+                a, b = segment[1:3]
+                edge = fitz.Rect(a, b).normalize() + (-.5, -.5, .5, .5)
+                if edge.x0 >= original.x1 and edge.y0 < original.y1 and edge.y1 > original.y0:
+                    right = min(right, edge.x0-1)
+                obstacles.append(edge)
+    obstacles.extend(fitz.Rect(im["bbox"]) for im in page.get_image_info())
+    lines = []
+    space = font.text_length(" ", fontsize=size)
+    for paragraph in value.split("\n"):
+        line, width = "", 0.
+        for word in paragraph.split(" "):
+            length = font.text_length(word, fontsize=size)
+            if length > right-x:
+                raise ValueError("Слово не помещается. Добавьте перенос.")
+            if line and width+space+length > right-x:
+                lines.append(line)
+                line, width = "", 0.
+            width += length + (space if line else 0)
+            line += (" " if line else "") + word
+        lines.append(line)
+    region = fitz.Rect(original)
+    for i, line in enumerate(lines):
+        baseline = y+i*step
+        box = fitz.Rect(x, baseline-size*font.ascender, x+font.text_length(line, fontsize=size),
+                        baseline-size*font.descender)
+        if box.y1 > bottom or box.y0 < 0 or any(box.intersects(b) for b in others+obstacles):
+            raise ValueError("Не хватает места до соседнего текста, рисунка или границы таблицы.")
+        region |= box
+    if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
+        raise ValueError("На странице есть неподтверждённое скрытие текста.")
+    for _, center, w, h, angle, _ in object_records(page):
+        outline = fitz.Rect(-w/2, -h/2, w/2, h/2) * fitz.Matrix(angle)
+        outline += (center.x(), center.y(), center.x(), center.y())
+        if region.intersects(outline):
+            raise ValueError("Область занята объектом MiniAcro. Сначала переместите его.")
+    for box in boxes:
+        page.add_redact_annot(box, fill=False, cross_out=False)
+    rewrite_base_text(page)
+    if data:
+        page.insert_font(fontname=resource, fontbuffer=data)
+    rgb = tuple(c/255 for c in fitz.sRGB_to_rgb(source["color"]))
+    for i, line in enumerate(lines):
+        if line:
+            page.insert_text((x, y+i*step), line, fontsize=size, fontname=resource, color=rgb)
+    return region, font.name, fallback
+
+
 def replace_simple_span(page, old, new, position=None):
     """Replace exactly one complete, unrotated span without altering graphics."""
     if not new.isprintable() or not old or page.rotation:
@@ -1448,7 +1587,7 @@ def replace_simple_span(page, old, new, position=None):
     if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
         raise ValueError("Страница содержит неподтверждённое скрытие текста.")
     page.add_redact_annot(rect, fill=False, cross_out=False)
-    page.apply_redactions(images=0, graphics=0, text=0)
+    rewrite_base_text(page)
     color = fitz.sRGB_to_rgb(span["color"])
     if data:
         page.insert_font(fontname=resource, fontbuffer=data)
@@ -1815,13 +1954,26 @@ class EditorTab(QWidget):
         self.documents.setTextElideMode(Qt.ElideMiddle)
         self.documents.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.documents.currentRowChanged.connect(self.switch_document)
+        self.shape_drag = self.drag_points = None
         self.shape_panel = QWidget()
         selected = QHBoxLayout(self.shape_panel)
         selected.setContentsMargins(0, 0, 0, 0)
-        command(selected, "Свойства фигуры", self.edit_shape)
+        self.stroke_color = command(selected, "Цвет", self.choose_stroke)
+        self.stroke_width = QDoubleSpinBox()
+        self.stroke_width.setRange(.25, 30)
+        self.stroke_width.setSingleStep(.25)
+        self.stroke_width.setSuffix(" пт")
+        self.stroke_alpha = opacity_field()
+        for field, tip in ((self.stroke_width, "Толщина линии"), (self.stroke_alpha, "Непрозрачность")):
+            field.setToolTip(tip)
+            selected.addWidget(field)
+            field.editingFinished.connect(self.finish_stroke)
+        command(selected, "Размеры", self.edit_shape)
         command(selected, "Удалить фигуру", self.delete_shape, "danger")
         self.shape_panel.hide()
         files.addWidget(self.shape_panel)
+        selected.setContentsMargins(12, 4, 12, 4)
+
         files.addStretch()
         self.changes = QLabel()
         files.addWidget(self.changes)
@@ -2937,8 +3089,19 @@ class EditorTab(QWidget):
             painter.setPen(QPen(QColor("#2171dd"), 1, Qt.DashLine))
             painter.drawRect(QRectF(p, q).normalized().adjusted(-4, -4, 4, 4))
             painter.setBrush(QColor("white"))
-            for point in (p, q):
+            for point in self.shape_handles():
                 painter.drawEllipse(point, 4, 4)
+            if self.drag_points:
+                p, q = self.drag_points
+                painter.setPen(QPen(QColor("#1685ef"), 2, Qt.DashLine))
+                painter.setBrush(QColor(40, 130, 245, 35))
+                kind = self.selected_shape[1]
+                if kind == "rect":
+                    painter.drawRect(QRectF(p, q).normalized())
+                elif kind == "oval":
+                    painter.drawEllipse(QRectF(p, q).normalized())
+                else:
+                    painter.drawLine(p, q)
         if self.shape_mode and self.shape_start is not None and self.cursor_pt is not None:
             p, q = self.shape_start*self.zoom, self.cursor_pt
             rect = QRectF(p, q).normalized()
@@ -2973,6 +3136,101 @@ class EditorTab(QWidget):
         points = [fitz.Point(*v)*matrix for v in (a, b)]
         return [QPointF(pt.x, pt.y)*self.zoom for pt in points]
 
+    def shape_handles(self):
+        if not self.selected_shape:
+            return []
+        _, kind, a, b, *_ = self.selected_shape
+        p, q = self.display_points(a, b)
+        if kind in ("line", "arrow"):
+            return [p, q]
+        return [p, q, QPointF(p.x(), q.y()), QPointF(q.x(), p.y())]
+
+    def activate_shape(self, record):
+        self.selected_shape = record
+        _, _, _, _, rgb, width, opacity = record
+        color_swatch(self.stroke_color, QColor.fromRgbF(*rgb))
+        for field, value in ((self.stroke_width, width), (self.stroke_alpha, round(opacity*100))):
+            field.blockSignals(True)
+            field.setValue(value)
+            field.blockSignals(False)
+        self.shape_panel.show()
+        self.view.setFocus()
+        self.view.viewport().update()
+
+    def choose_stroke(self):
+        if self.selected_shape:
+            color = QColorDialog.getColor(QColor.fromRgbF(*self.selected_shape[4]), self)
+            if color.isValid():
+                self.update_stroke(color)
+
+    def update_stroke(self, color=None):
+        if not self.selected_shape:
+            return
+        _, _, a, b, rgb, _, _ = self.selected_shape
+        self.change_shape(a, b, color.getRgbF()[:3] if color else rgb,
+                          self.stroke_width.value(), self.stroke_alpha.value()/100)
+
+    def change_shape(self, a, b, rgb, width, opacity):
+        ref, kind, *_ = self.selected_shape
+        row = self.thumbs.currentRow()
+        page = self.doc[row]
+        snapshot = self.doc.tobytes(deflate=True)
+        contents = self.doc.xref_get_key(page.xref, "Contents")[1]
+        try:
+            draw_pdf_shape(page, kind, fitz.Point(*a), fitz.Point(*b), rgb, width, opacity)
+            replacement = list(shape_records(page))[-1]
+            refs = page.get_contents()[:-1]
+            refs[refs.index(ref)] = replacement[0]
+            self.doc.xref_set_key(page.xref, "Contents",
+                                   "[" + " ".join(f"{r} 0 R" for r in refs) + "]")
+        except (ValueError, RuntimeError, IndexError) as exc:
+            self.doc.xref_set_key(page.xref, "Contents", contents)
+            self.notify(str(exc))
+            self.view.viewport().update()
+            return
+        self._full_save = True
+        self.push_undo(snapshot)
+        self.show_page(row)
+        self.activate_shape(replacement)
+
+    def begin_shape_drag(self, pos):
+        handles = self.shape_handles()
+        handle = next((i for i, p in enumerate(handles) if (p-pos).manhattanLength() <= 10), None)
+        if handle is None and not self.select_shape(pos):
+            return False
+        self.shape_drag = (pos, handle)
+        self.drag_points = None
+        return True
+
+    def drag_shape(self, pos, finish=False):
+        origin, handle = self.shape_drag
+        p, q = self.shape_handles()[:2]
+        bounds = self.page_bounds
+        delta = pos-origin
+        if handle is None:
+            delta.setX(max(-min(p.x(), q.x()), min(delta.x(), bounds.right()-max(p.x(), q.x()))))
+            delta.setY(max(-min(p.y(), q.y()), min(delta.y(), bounds.bottom()-max(p.y(), q.y()))))
+            p, q = p+delta, q+delta
+        else:
+            x, y = (p, q, p, q)[handle], (p, q, q, p)[handle]
+            x.setX(max(0., min(bounds.right(), x.x()+delta.x())))
+            y.setY(max(0., min(bounds.bottom(), y.y()+delta.y())))
+        self.drag_points = (p, q)
+        self.view.viewport().update()
+        if finish:
+            self.shape_drag = self.drag_points = None
+            if delta.manhattanLength() < 3:
+                return
+            matrix = self.doc[self.thumbs.currentRow()].derotation_matrix
+            a, b = [list(fitz.Point(pt.x()/self.zoom, pt.y()/self.zoom)*matrix) for pt in (p, q)]
+            self.change_shape(a, b, *self.selected_shape[4:])
+
+    def finish_stroke(self):
+        if self.selected_shape:
+            width, alpha = self.selected_shape[-2:]
+            if (round(width, 2), round(alpha*100)) != (self.stroke_width.value(), self.stroke_alpha.value()):
+                self.update_stroke()
+
     def select_shape(self, pos):
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QPainterPath, QPainterPathStroker
@@ -2994,14 +3252,12 @@ class EditorTab(QWidget):
             stroke = QPainterPathStroker()
             stroke.setWidth(width*self.zoom+12)
             if stroke.createStroke(path).contains(pos):
-                self.selected_shape = record
-                self.shape_panel.show()
-                self.view.setFocus()
-                self.view.viewport().update()
+                self.activate_shape(record)
                 return True
         return False
 
     def clear_shape(self):
+        self.shape_drag = self.drag_points = None
         self.selected_shape = None
         self.shape_panel.hide()
         self.view.viewport().update()
@@ -3089,8 +3345,7 @@ class EditorTab(QWidget):
             return
         self.push_undo(snapshot)
         self.show_page(row)
-        self.selected_shape = list(shape_records(page))[-1]
-        self.shape_panel.show()
+        self.activate_shape(list(shape_records(page))[-1])
 
     def toggle_guides(self):
         self.guides = not self.guides
@@ -3158,6 +3413,101 @@ class EditorTab(QWidget):
                 return
         self.notify("Текст не найден.")
 
+    def inline_text(self, row, pos):
+        page = self.doc[row]
+        try:
+            group, _ = text_group(page, pos)
+        except ValueError as exc:
+            self.notify(str(exc))
+            return
+        original = " ".join(s["text"] for s in group)
+        viewport = self.view.viewport()
+        panel = QDialog(self, Qt.Dialog | Qt.FramelessWindowHint)
+        panel.setObjectName("editParagraph")
+        panel.setStyleSheet("QDialog#editParagraph {border: 1px solid #5389d8;}")
+        panel.setWindowTitle("Редактирование абзаца")
+        layout = QVBoxLayout(panel)
+        field = QTextEdit()
+        field.setAcceptRichText(False)
+        field.setPlainText(original)
+        font = QFont(group[0]["font"].split("+")[-1])
+        font.setPixelSize(max(14, min(32, round(group[0]["size"]*self.zoom))))
+        field.setFont(font)
+        field.setFixedHeight(104)
+        layout.addWidget(field)
+        preview = QLabel()
+        preview.setFixedHeight(116)
+        layout.addWidget(preview)
+        note = QLabel("Введите текст. Перенос по словам выполняется автоматически.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        controls = QHBoxLayout()
+        controls.addStretch()
+        cancel = QPushButton("Отмена")
+        apply = QPushButton("Применить")
+        controls.addWidget(cancel)
+        controls.addWidget(apply)
+        layout.addLayout(controls)
+        apply.setEnabled(False)
+        cancel.clicked.connect(panel.reject)
+        apply.clicked.connect(panel.accept)
+        QShortcut(QKeySequence("Ctrl+Return"), panel, lambda: apply.click())
+        panel.setFixedWidth(min(570, max(320, viewport.width()-10)))
+        snapshot = self.doc.tobytes(deflate=True)
+        candidate = None
+        timer = QTimer(panel)
+        timer.setSingleShot(True)
+
+        def refresh():
+            nonlocal candidate
+            value = field.toPlainText()
+            if value == original:
+                return
+            try:
+                candidate = fitz.open(stream=snapshot, filetype="pdf")
+                rect, name, fallback = reflow_text(candidate[row], pos, value)
+                rect = (rect + (-4, -4, 4, 4)) & page.rect
+                scale = min(3., (panel.width()-38)/rect.width, 114/rect.height)
+                pix = candidate[row].get_pixmap(matrix=fitz.Matrix(scale, scale), clip=rect)
+                preview.setPixmap(QPixmap.fromImage(QImage(pix.samples, pix.width, pix.height,
+                                                            pix.stride, QImage.Format_RGB888).copy()))
+                note.setText(("Замена шрифта — " if fallback else "Исходный шрифт — ") + name)
+                apply.setEnabled(True)
+            except (ValueError, RuntimeError) as exc:
+                note.setText(str(exc))
+
+        def changed():
+            nonlocal candidate
+            if candidate is not None:
+                candidate.close()
+                candidate = None
+            apply.setEnabled(False)
+            preview.clear()
+            note.setText("Предпросмотр")
+            timer.start(240)
+
+        field.textChanged.connect(changed)
+        timer.timeout.connect(refresh)
+        panel.adjustSize()
+        box = group[0]["bbox"]
+        anchor = self.view.mapFromScene(QPointF(box[0], box[1])*self.zoom)
+        panel.move(viewport.mapToGlobal(type(anchor)(
+            max(0, min(anchor.x()-14, viewport.width()-panel.width())),
+            max(0, min(anchor.y()-14, viewport.height()-panel.height())))))
+        field.setFocus()
+        field.selectAll()
+        accepted = panel.exec()
+        timer.stop()
+        panel.deleteLater()
+        if accepted and candidate is not None and apply.isEnabled():
+            self.doc.close()
+            self.doc = candidate
+            self._full_save = True
+            self.push_undo(snapshot)
+            self.show_page(row)
+        elif candidate is not None:
+            candidate.close()
+
     def replace_text(self, point=None):
         if not self._need() or not self.commit_image():
             return
@@ -3165,14 +3515,8 @@ class EditorTab(QWidget):
         pos = None
         if isinstance(point, QPointF):
             pos = fitz.Point(point.x()/self.zoom, point.y()/self.zoom)*page.derotation_matrix
-            choices = [span for block in page.get_text("dict", flags=0)["blocks"]
-                       for line in block.get("lines", []) for span in line["spans"]
-                       if pos in fitz.Rect(span["bbox"])]
-            if len(choices) != 1:
-                return
-            old, ok = choices[0]["text"], True
-        else:
-            old, ok = QInputDialog.getText(self, "Замена", "Фрагмент на текущей странице:")
+            return self.inline_text(self.thumbs.currentRow(), pos)
+        old, ok = QInputDialog.getText(self, "Замена", "Фрагмент на текущей странице:")
         if not ok or not old.strip():
             return
         new, ok = QInputDialog.getText(self, "Замена", "Новый текст:", text=old)
@@ -4315,7 +4659,7 @@ class ConvertTab(QWidget):
                     except Exception as e:
                         LOG.warning("Operation failed", exc_info=True)
                         bad += 1
-                        w.log.emit(f"   ОШИБКА: {conversion_error(e)}")
+                        w.log.emit(f"   {p} → {out} • {type(e).__name__}: {conversion_error(e)}")
                     w.report_progress(i, n)
                 if bad:
                     raise RuntimeError(f"Не удалось конвертировать файлов: {bad} из {n}")
@@ -4350,7 +4694,7 @@ class ConvertTab(QWidget):
                     except Exception as e:
                         LOG.warning("Operation failed", exc_info=True)
                         bad += 1
-                        w.log.emit(f"   ОШИБКА: {conversion_error(e)}")
+                        w.log.emit(f"   {p} → {out} • {type(e).__name__}: {conversion_error(e)}")
                     w.report_progress(i, n)
                 if bad:
                     raise RuntimeError(f"Не удалось конвертировать файлов: {bad} из {n}")
@@ -4379,6 +4723,8 @@ class ConvertTab(QWidget):
                                                 env=office_environment())
                     except subprocess.TimeoutExpired:
                         return None
+                    if result.stderr:
+                        w.log.emit("LibreOffice: " + result.stderr.decode(errors="replace").strip()[:500])
                     if result.returncode:
                         w.log.emit(f"   LibreOffice: код {result.returncode}")
                     good = []
@@ -4391,7 +4737,7 @@ class ConvertTab(QWidget):
                             good.append(src)
                         except Exception as exc:
                             LOG.warning("Operation failed", exc_info=True)
-                            w.log.emit(f"   {src.name}: {conversion_error(exc)}")
+                            w.log.emit(f"   {src} → {out} • {type(exc).__name__}: {conversion_error(exc)}")
                     return good
 
             ok = 0
@@ -5928,9 +6274,9 @@ class Main(QMainWindow):
             "при достижении края. Ctrl+колесо, кнопки и поле процентов меняют масштаб.\n\n"
             "Страницы → Повышенная чёткость: после прокрутки уточняется видимая часть листа. Для сканов качество зависит от оригинала.\n\n"
             "Текст и изображения: выберите инструмент, нажмите на страницу. "
-            "После выделения доступны размеры, поворот и свойства. Фигуры: две точки на листе. Для изменения размера и цвета откройте «Фигуры → Изменить фигуру».\nДвойной щелчок по строке открывает её для замены. В меню «Страницы» можно включить непрерывную прокрутку.\n\n"
+            "После выделения доступны размеры, поворот и свойства. Перетащите фигуру за контур, а для изменения размера потяните за маркер. Цвет, толщину и непрозрачность можно изменить на верхней панели.\nДважды нажмите на текст, чтобы изменить абзац. Проверьте результат и нажмите Ctrl+Enter. В меню «Страницы» можно включить непрерывную прокрутку.\n\n"
             "Инструменты: поиск текста, замена фрагмента строки, OCR всего PDF или выбранных страниц, сравнение "
-            "документов, направляющие и восстановление копии. Замена текста ограничена простыми строками; "
+            "документов, направляющие и восстановление копии. Перенос слов работает в однородных горизонтальных абзацах. "
             "В сборку входят русский и английский языки OCR.\n\n"
             "Страницы: извлечение сохраняет один файл, разделение — несколько файлов. "
             "Ctrl+S — сохранить, Ctrl+Z — отменить, Ctrl+F — найти, Esc — отменить инструмент.\n\n"

@@ -1090,8 +1090,8 @@ def draw_pdf_shape(page, kind, start, end, color, width):
 
 def replace_simple_span(page, old, new):
     """Replace exactly one complete, unrotated span without altering graphics."""
-    if not new.isascii() or not new.isprintable() or not old or page.rotation:
-        raise ValueError("Поддерживается простая неповёрнутая строка и латинский текст.")
+    if not new.isprintable() or not old or page.rotation:
+        raise ValueError("Поддерживается простая неповёрнутая строка без переносов.")
     spans = [(line, span) for block in page.get_text("dict")["blocks"]
              for line in block.get("lines", []) for span in line["spans"]]
     hits = [(line, span) for line, span in spans if span["text"] == old]
@@ -1104,15 +1104,21 @@ def replace_simple_span(page, old, new):
     if any(other is not span and rect.intersects(fitz.Rect(other["bbox"]))
            for _, other in spans):
         raise ValueError("Строка пересекается с другим текстом.")
-    if fitz.get_text_length(new, fontname="helv", fontsize=span["size"]) > rect.width:
+    fontfile = find_font() if has_non_ascii(new) else None
+    if has_non_ascii(new) and not fontfile:
+        raise ValueError("Для кириллицы нужен системный TTF-шрифт.")
+    font = fitz.Font(fontfile=fontfile) if fontfile else fitz.Font("helv")
+    if any(not font.has_glyph(ord(char)) for char in new):
+        raise ValueError("В выбранном шрифте отсутствуют символы.")
+    if font.text_length(new, fontsize=span["size"]) > rect.width:
         raise ValueError("Новый текст не помещается.")
     if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
         raise ValueError("Страница содержит неподтверждённое скрытие текста.")
     page.add_redact_annot(rect, fill=False, cross_out=False)
     page.apply_redactions(images=0, graphics=0, text=0)
     color = fitz.sRGB_to_rgb(span["color"])
-    page.insert_text(span["origin"], new, fontsize=span["size"], fontname="helv",
-                     color=tuple(c/255 for c in color))
+    page.insert_text(span["origin"], new, fontsize=span["size"], fontname="MiniAcroReplacement" if fontfile else "helv",
+                     fontfile=fontfile, color=tuple(c/255 for c in color))
 
 
 def compare_documents(first, second):
@@ -1222,7 +1228,8 @@ class EditorTab(QWidget):
         tools_menu = QMenu(tools)
         for label, handler in (("Найти текст…", self.find_text),
                                ("Заменить строку…", self.replace_text),
-                               ("OCR текущей страницы…", self.ocr_page),
+                               ("OCR: распознать текст…", self.ocr_page),
+                               ("OCR: поисковая копия страницы…", self.ocr_searchable),
                                ("Сравнить PDF…", self.compare_pdf),
                                ("Направляющие", self.toggle_guides),
                                ("Восстановить копию…", self.recover_copy)):
@@ -2240,12 +2247,12 @@ class EditorTab(QWidget):
         old, ok = QInputDialog.getText(self, "Замена", "Точная строка на текущей странице:")
         if not ok or not old.strip():
             return
-        new, ok = QInputDialog.getText(self, "Замена", "Новый текст (латиница):")
+        new, ok = QInputDialog.getText(self, "Замена", "Новый текст:")
         if not ok or not new.strip():
             return
         row = self.thumbs.currentRow()
         if QMessageBox.question(self, "Замена строки",
-                "Изменить одну простую строку? Шрифт будет заменён на Helvetica.") != QMessageBox.Yes:
+                "Изменить одну простую строку? Шрифт будет заменён на системный шрифт или Helvetica.") != QMessageBox.Yes:
             return
         snapshot = self.doc.tobytes(deflate=True)
         clone = fitz.open(stream=snapshot, filetype="pdf")
@@ -2275,6 +2282,40 @@ class EditorTab(QWidget):
             QMessageBox.warning(self, "OCR", "Проверьте установку Tesseract и языков.\n" + str(exc))
             return
         self.show_report("Распознанный текст (можно скопировать)", result)
+
+    def ocr_searchable(self):
+        if not self._need() or not self.commit_image():
+            return
+        if self._protected:
+            self.notify("Для защищённых документов сначала сохраните отдельную копию.")
+            return
+        if QMessageBox.question(self, "OCR", "Создать отдельный PDF текущей страницы с "
+                "поисковым текстовым слоем? Страница станет растровой, оригинал не изменится.") != QMessageBox.Yes:
+            return
+        lang, ok = QInputDialog.getItem(self, "OCR", "Язык:", ["rus+eng", "eng", "rus"], 0, False)
+        if not ok:
+            return
+        name, _ = QFileDialog.getSaveFileName(self, "Поисковая копия", "", "PDF (*.pdf)")
+        if not name:
+            return
+        target = Path(name)
+        if target.suffix.lower() != ".pdf":
+            target = target.with_suffix(".pdf")
+        if target.exists() or (self.path and target.resolve() == self.path.resolve()):
+            QMessageBox.warning(self, "OCR", "Выберите новое имя; существующий файл не заменяется.")
+            return
+        try:
+            page = self.doc[self.thumbs.currentRow()]
+            scale = min(300/72, math.sqrt(16_000_000/max(1., page.rect.width*page.rect.height)))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            pix.set_dpi(round(scale*72), round(scale*72))
+            data = pix.pdfocr_tobytes(language=lang)
+            with target.open("xb") as file:
+                file.write(data)
+        except (RuntimeError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "OCR", "Проверьте Tesseract и языковые данные.\n" + str(exc))
+            return
+        self.notify("Поисковая копия сохранена: " + target.name)
 
     def show_report(self, title, result):
         dialog = QDialog(self)
@@ -4015,7 +4056,8 @@ class StampTab(QWidget):
                         ok += 1
                     finally:
                         try:
-                            doc.close()
+                            if not doc.is_closed:
+                                doc.close()
                         except Exception:
                             LOG.warning("Failed to close PDF after batch image insertion", exc_info=True)
                 except Exception as e:
@@ -4576,7 +4618,8 @@ class BatchTab(QWidget):
                             ok += 1
                     finally:
                         try:
-                            doc.close()
+                            if not doc.is_closed:
+                                doc.close()
                         except Exception:
                             LOG.warning("Failed to close PDF after batch processing", exc_info=True)
                 except Exception as e:

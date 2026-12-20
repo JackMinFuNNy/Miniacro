@@ -118,3 +118,14 @@ def test_recovery_copy(qt, tmp_path, monkeypatch):
     editor.doc.close()
     editor.doc = None
     editor.close()
+
+
+def test_replace_cyrillic():
+    if not m.find_font():
+        pytest.skip("No system TTF with Cyrillic")
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 60), "Original long line", fontsize=12)
+        m.replace_simple_span(page, "Original long line", "Привет")
+        assert "Привет" in page.get_text()
+        assert "Original" not in page.get_text()

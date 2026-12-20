@@ -1351,6 +1351,8 @@ class TextDialog(QDialog):
         color_swatch(self.cbtn, self.color)
         self.cbtn.clicked.connect(self.pick)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Применить")
+        bb.button(QDialogButtonBox.Cancel).setText("Отмена")
         bb.button(QDialogButtonBox.Ok).setToolTip("Вставить надпись")
         bb.button(QDialogButtonBox.Cancel).setToolTip("Закрыть без вставки")
         bb.accepted.connect(self.accept)
@@ -1712,6 +1714,7 @@ def view_changes(parent, left, right, summary):
     dialog.show()
     update()
     dialog.exec()
+    dialog.deleteLater()
 
 
 def shape_records(page):
@@ -1955,6 +1958,12 @@ class EditorTab(QWidget):
         self.documents.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.documents.currentRowChanged.connect(self.switch_document)
         self.shape_drag = self.drag_points = None
+        from PySide6.QtCore import QVariantAnimation
+        self.shape_fade = QVariantAnimation(self)
+        self.shape_fade.setDuration(150)
+        self.shape_fade.setStartValue(.25)
+        self.shape_fade.setEndValue(1.)
+        self.shape_fade.valueChanged.connect(lambda _: self.view.viewport().update())
         self.shape_panel = QWidget()
         selected = QHBoxLayout(self.shape_panel)
         selected.setContentsMargins(0, 0, 0, 0)
@@ -2102,7 +2111,6 @@ class EditorTab(QWidget):
         self.view.width_spin, self.view.height_spin, self.view.turn = self.iw, self.ih, self.angle
         self.view.free_size = lambda: not self.lock_ratio.isChecked()
         self.view.clicked.connect(self.canvas_click)
-        from PySide6.QtCore import QVariantAnimation
         self.animation = QVariantAnimation(self)
         self.animation.setDuration(125)
         self.animation.valueChanged.connect(lambda t: self.view.setTransform(QTransform().scale(t, t)))
@@ -3086,6 +3094,7 @@ class EditorTab(QWidget):
         if self.selected_shape:
             _, _, a, b, *_ = self.selected_shape
             p, q = self.display_points(a, b)
+            painter.setOpacity(self.shape_fade.currentValue())
             painter.setPen(QPen(QColor("#2171dd"), 1, Qt.DashLine))
             painter.drawRect(QRectF(p, q).normalized().adjusted(-4, -4, 4, 4))
             painter.setBrush(QColor("white"))
@@ -3154,6 +3163,7 @@ class EditorTab(QWidget):
             field.setValue(value)
             field.blockSignals(False)
         self.shape_panel.show()
+        self.shape_fade.start()
         self.view.setFocus()
         self.view.viewport().update()
 
@@ -3666,10 +3676,12 @@ class EditorTab(QWidget):
         edit.setReadOnly(True)
         layout.addWidget(edit)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText("Закрыть")
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.resize(640, 450)
         dialog.exec()
+        dialog.deleteLater()
 
     def compare_pdf(self):
         if not self._need() or not self.commit_image():
@@ -3737,10 +3749,14 @@ class EditorTab(QWidget):
         delete = QCheckBox("Удалить выбранную фигуру")
         form.addRow(delete)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Применить")
+        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
-        if not dialog.exec():
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if not accepted:
             return
         ref, kind, *_ = records[select.currentIndex()]
         coords = [s.value()*MM for s in fields[:4]]
@@ -3880,7 +3896,9 @@ class EditorTab(QWidget):
             color_swatch(dlg.cbtn, dlg.color)
             dlg.setWindowTitle("Изменить надпись")
         with FileDialogGuard():
-            if dlg.exec() != QDialog.Accepted or not dlg.txt.toPlainText().strip():
+            accepted = dlg.exec()
+            dlg.deleteLater()
+            if accepted != QDialog.Accepted or not dlg.txt.toPlainText().strip():
                 return
         style = [dlg.txt.toPlainText(), dlg.family.currentFont().family(),
                  dlg.size.value(), dlg.color.name(),
@@ -6284,10 +6302,12 @@ class Main(QMainWindow):
             "Для сравнения и конвертации оригиналы не изменяются.")
         layout.addWidget(content)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText("Закрыть")
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
         dlg.resize(620, 480)
         dlg.exec()
+        dlg.deleteLater()
 
     def update_count(self, *_):
         panel = self.panels.currentWidget()

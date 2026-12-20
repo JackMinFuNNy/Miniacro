@@ -138,3 +138,19 @@ def test_repeated_search_then_click(editor, monkeypatch):
     monkeypatch.setattr(m.QMessageBox, "exec", lambda _: m.QMessageBox.Yes)
     e.apply_word()
     assert [w[4] for w in sorted(e.doc[0].get_text("words"))] == ["123", "123", "456"]
+
+
+def test_click_second_fragment_opens_replacement(editor, monkeypatch):
+    e = editor
+    page = e.doc[0]
+    page.insert_text((50, 180), "315.0 315.0", fontsize=20)
+    boxes = page.search_for("315")
+    answers = iter(["315", "628"])
+    monkeypatch.setattr(m.QInputDialog, "getText", lambda *a, **kw: (next(answers), True))
+    monkeypatch.setattr(m.QMessageBox, "exec", lambda _: m.QMessageBox.Yes)
+    monkeypatch.setattr(m.QMessageBox, "warning", lambda *a: pytest.fail(str(a)))
+    e.replace_text()
+    click(e, boxes[1].x0+5, 173)
+    assert "315.0 628.0" in e.doc[0].get_text()
+    e.do_undo()
+    assert "315.0 315.0" in e.doc[0].get_text()

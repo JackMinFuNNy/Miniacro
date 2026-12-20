@@ -740,7 +740,11 @@ def conversion_error(error):
 OCR_TIMEOUT = 90
 
 
-def run_ocr_process(channel, source, rows, language, output):
+class OcrDisconnected(RuntimeError):
+    """The worker exited without delivering a terminal message."""
+
+
+def run_ocr_process(channel, source, rows, language, output, retry=False):
     """Own the MuPDF document in a separate process, including rasterization."""
     os.environ["OMP_THREAD_LIMIT"] = "2"
     os.environ["OMP_NUM_THREADS"] = "2"
@@ -767,11 +771,11 @@ def run_ocr_process(channel, source, rows, language, output):
                 searchable_copy(doc, rows, output, language, progress)
             else:
                 progress(0)
-                words = page_words(doc[rows[0]], language)
+                words = page_words(doc[rows[0]], language, max_dpi=180 if retry else 300)
                 for i in range(0, len(words), 64):
                     send("words", [(list(box), value, span) for box, value, span in words[i:i+64]])
         send("done", None)
-    except (RuntimeError, ValueError, OSError, MemoryError, IndexError, EOFError) as exc:
+    except (RuntimeError, ValueError, OSError, MemoryError, IndexError, EOFError, fitz.mupdf.FzErrorBase, TypeError) as exc:
         send("error", f"{type(exc).__name__}: {exc}")
     finally:
         channel.close()
@@ -788,6 +792,7 @@ class OcrTask:
         self.index = -1
         self.started = self.last_progress = time.monotonic()
         self.process = self.reader = self.folder = self.output = None
+        self.retry = False
         self.transport = None
         self.messages = queue.SimpleQueue()
         self.complete = False
@@ -800,7 +805,7 @@ class OcrTask:
             self.folder = tempfile.TemporaryDirectory(dir=self.target.parent)
             self.output = Path(self.folder.name) / "result.pdf"
         doc = editor.doc
-        if doc.name and not doc.is_dirty and not editor._protected and Path(doc.name).is_file():
+        if not self.retry and doc.name and not doc.is_dirty and not editor._protected and Path(doc.name).is_file():
             source = str(Path(doc.name).resolve())
         elif not self.target:
             # Never write an unlocked copy of a protected page to disk.
@@ -820,7 +825,7 @@ class OcrTask:
                 source_reader, source_writer = ctx.Pipe(duplex=False)
                 source = source_reader
             self.process = ctx.Process(target=run_ocr_process,
-                                       args=(writer, source, rows, self.language, self.output),
+                                       args=(writer, source, rows, self.language, self.output, self.retry),
                                        daemon=True)
             self.process.start()
         except (OSError, RuntimeError, ValueError):
@@ -859,8 +864,10 @@ class OcrTask:
                 if message[0] in ("done", "error"):
                     break
         except EOFError:
-            self.messages.put(("error", "Процесс OCR завершился без результата."))
-        except (OSError, ValueError, MemoryError) as exc:
+            self.messages.put(("disconnect", "Процесс OCR завершился без результата."))
+        except OSError as exc:
+            self.messages.put(("disconnect", str(exc)))
+        except (ValueError, MemoryError) as exc:
             self.messages.put(("error", f"Ошибка передачи данных OCR: {exc}"))
         finally:
             self.reader.close()
@@ -881,6 +888,11 @@ class OcrTask:
                     if span:
                         span["dir"] = tuple(span["dir"])
                     self.words.append((fitz.Rect(box), word, span))
+            elif kind == "disconnect":
+                self.process.join(timeout=.05)
+                code = self.process.exitcode
+                phase = "запуск" if self.index < 0 else "обработка страницы"
+                raise OcrDisconnected(f"{value} Этап — {phase}. Код выхода — {code}.")
             elif kind == "error":
                 raise RuntimeError(value)
             elif kind == "done":
@@ -913,10 +925,10 @@ class OcrTask:
             self.folder.cleanup()
 
 
-def page_words(page, language=None):
+def page_words(page, language=None, *, max_dpi=300):
     """Return display-independent boxes; never identify a word by its string alone."""
     if language:
-        dpi = min(300, int(72*math.sqrt(10_000_000/max(1., page.rect.get_area()))))
+        dpi = min(max_dpi, int(72*math.sqrt(10_000_000/max(1., page.rect.get_area()))))
         if dpi < 1:
             raise ValueError("Слишком большой формат страницы для OCR.")
         layer = page.get_textpage_ocr(language=language, dpi=dpi,
@@ -1572,6 +1584,9 @@ class PageView(QGraphicsView):
                 self.owner.cursor_pt = pos
                 self.owner.canvas_click(pos)
                 return
+            if isinstance(self.owner, EditorTab) and self.owner.pick_replacement(pos):
+                e.accept()
+                return
             pts = self.handles()
             for i, p in enumerate(pts[:5]):
                 if (pos-p).manhattanLength() <= 13:
@@ -1840,10 +1855,24 @@ def replace_simple_span(page, old, new, position=None):
     spans = [(line, span) for block in page.get_text("dict")["blocks"]
              for line in block.get("lines", []) for span in line["spans"]]
     hits = [(line, span) for line, span in spans if old in span["text"] and (position is None or position in fitz.Rect(span["bbox"]))]
-    if len(hits) != 1 or hits[0][1]["text"].count(old) != 1:
+    if len(hits) != 1 or (position is None and hits[0][1]["text"].count(old) != 1):
         raise ValueError("Фрагмент должен встречаться на странице один раз.")
     line, span = hits[0]
-    new = span["text"].replace(old, new, 1)
+    start = span["text"].find(old)
+    if span["text"].count(old) > 1:
+        raw = [item for block in page.get_text("rawdict", flags=0)["blocks"]
+               for ln in block.get("lines", []) for item in ln["spans"]
+               if item["bbox"] == span["bbox"]]
+        if len(raw) != 1:
+            raise ValueError("Не удалось определить границы фрагмента.")
+        chars = raw[0]["chars"]
+        offsets = [match.start() for match in re.finditer(re.escape(old), span["text"])
+                   if any(position in fitz.Rect(c["bbox"])
+                          for c in chars[match.start():match.end()])]
+        if len(offsets) != 1:
+            raise ValueError("Нажмите в середину нужного фрагмента.")
+        start = offsets[0]
+    new = span["text"][:start] + new + span["text"][start+len(old):]
     rect = fitz.Rect(span["bbox"])
     if line["dir"] != (1.0, 0.0):
         raise ValueError("Сложная строка не поддерживается.")
@@ -2554,6 +2583,7 @@ class EditorTab(QWidget):
         command(selected, "Удалить фигуру", self.delete_shape, "danger")
         self.shape_panel.hide()
         files.addWidget(self.shape_panel)
+        self.replace_hits = None
         self.word = self.ocr_key = None
         self.ocr_words = []
         self.word_panel = QWidget()
@@ -3227,6 +3257,7 @@ class EditorTab(QWidget):
         self._schedule_thumbs()
 
     def show_page(self, i: int):
+        self.replace_hits = None
         self.clear_word()
         if not self.has_ocr():
             self.ocr_key, self.ocr_words = None, []
@@ -4371,6 +4402,19 @@ class EditorTab(QWidget):
         elif candidate is not None:
             candidate.close()
 
+    def pick_replacement(self, pos):
+        if not self.replace_hits or not self.doc or self.staged or self.text_mode:
+            return False
+        term, boxes = self.replace_hits
+        page = self.doc[self.thumbs.currentRow()]
+        pt = fitz.Point(pos.x()/self.zoom, pos.y()/self.zoom)*page.derotation_matrix
+        for box in boxes:
+            if pt in box:
+                self.select_word(pos)
+                self.replace_at(term, pt)
+                return True
+        return False
+
     def replace_text(self, point=None):
         if not self._need() or not self.commit_image():
             return
@@ -4388,8 +4432,12 @@ class EditorTab(QWidget):
         if not ok or not old.strip():
             return
         matches = page.search_for(old)
+        if not matches:
+            self.notify("Фрагмент не найден в текстовом слое страницы.")
+            return
         if len(matches) > 1:
             self.show_page(self.thumbs.currentRow())
+            self.replace_hits = old, matches
             for match in matches:
                 box = match * page.rotation_matrix
                 mark = self.scene.addRect(box.x0*self.zoom, box.y0*self.zoom, box.width*self.zoom,
@@ -4399,8 +4447,12 @@ class EditorTab(QWidget):
             self.view.centerOn(first.x0*self.zoom, first.y0*self.zoom)
             self.notify(f"Совпадений: {len(matches)}. Нажмите на нужное слово или число.")
             return
+        self.replace_at(old, pos)
+
+    def replace_at(self, old, pos):
+        page = self.doc[self.thumbs.currentRow()]
         new, ok = QInputDialog.getText(self, "Замена", "Новый текст:", text=old)
-        if not ok or not new.strip():
+        if not ok or not new.strip() or new == old:
             return
         row = self.thumbs.currentRow()
         snapshot = self.doc.tobytes(deflate=True)
@@ -4522,7 +4574,8 @@ class EditorTab(QWidget):
                     status += f"  •  {task.index+1} из {len(task.rows)}"
                     self.ocr_progress.setRange(0, len(task.rows))
                     self.ocr_progress.setValue(task.index)
-            self.ocr_label.setText(f"OCR  •  {status}  •  {seconds} с")
+            mode = "Повтор OCR (до 180 dpi)" if task.retry else "OCR"
+            self.ocr_label.setText(f"{mode}  •  {status}  •  {seconds} с")
             if not done:
                 return
             if task.target:
@@ -4530,8 +4583,29 @@ class EditorTab(QWidget):
                 self.stop_ocr("Поисковая копия сохранена: " + task.target.name)
                 return
         except (OSError, RuntimeError, ValueError, MemoryError) as exc:
+            if isinstance(exc, OcrDisconnected) and not task.target and not task.retry:
+                self.stop_ocr(None)
+                self.start_ocr(task.rows, task.language, report=task.report)
+                self.ocr_task.retry = True
+                self.ocr_label.setText("Повтор OCR по копии страницы")
+                return
             LOG.warning("OCR failed", exc_info=True)
             self.stop_ocr("Ошибка OCR: " + str(exc))
+            if isinstance(exc, OcrDisconnected) and task.retry:
+                try:
+                    native = page_words(self.doc[task.rows[0]])
+                except (RuntimeError, ValueError, MemoryError, fitz.mupdf.FzErrorBase):
+                    LOG.warning("PDF text extraction failed", exc_info=True)
+                    native = []
+                if native:
+                    self.ocr_words, self.ocr_key = native, task.key
+                    self.view.viewport().update()
+                    self.notify(f"Текстовый слой PDF — {len(native)} слов. Нажмите на нужное слово.")
+                    QMessageBox.warning(self, "OCR", f"{exc}\nПоказан встроенный текст PDF. "
+                                        "Текст внутри изображений мог остаться нераспознанным.")
+                    if task.report:
+                        self.ocr_report()
+                    return
             QMessageBox.warning(self, "OCR", str(exc))
             return
         self.stop_ocr(None)

@@ -93,6 +93,7 @@ def test_page_change_discards_pending_result(editor, monkeypatch):
     e.ocr_page()
     wait_until(lambda: not e.ocr_task)
     assert e.errors and e.ocr_button.isEnabled()
+    assert [w[1] for w in e.ocr_words] == ["PAGE", "2"]
 
 
 def test_export_searchable(editor, tmp_path):
@@ -187,3 +188,21 @@ def test_publish_result_without_waiting_for_worker_shutdown(editor, monkeypatch)
     assert e.ocr_task is None and e.ocr_button.isEnabled()
     assert [word for _, word, _ in e.ocr_words] == ["12345"]
     assert e.has_ocr() and not e.errors
+
+
+def crash_on_pdf(channel, source, *args):
+    if isinstance(source, str):
+        os._exit(17)
+    m.run_ocr_process(channel, source, *args)
+
+
+def test_retry_crash_from_snapshot(editor, monkeypatch):
+    try:
+        m.ocr_data("eng")
+    except RuntimeError:
+        pytest.skip("No English OCR data")
+    monkeypatch.setattr(m, "run_ocr_process", crash_on_pdf)
+    editor.start_ocr([0], "eng")
+    wait_until(lambda: not editor.ocr_task)
+    assert not editor.errors
+    assert "PAGE" in [w[1] for w in editor.ocr_words]

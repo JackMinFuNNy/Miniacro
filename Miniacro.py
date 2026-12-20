@@ -1213,6 +1213,9 @@ class PageView(QGraphicsView):
         if e.button() == Qt.LeftButton and isinstance(self.owner, EditorTab) and self.owner.shape_mode:
             start = self.owner.shape_start
             pos = self.mapToScene(e.position().toPoint())
+            if start is not None and self.owner.shape_mode == "redact":
+                bounds = self.owner.page_bounds
+                pos = QPointF(max(0., min(bounds.width(), pos.x())), max(0., min(bounds.height(), pos.y())))
             if start is not None and (pos-start*self.owner.zoom).manhattanLength() > 4:
                 self.owner.cursor_pt = pos
                 self.owner.shape_click(pos)
@@ -1615,10 +1618,299 @@ def redact_region(page, start, end):
     rect.normalize()
     if rect.is_empty or not (rect & (page.rect * page.derotation_matrix)):
         raise ValueError("Пустая область.")
+    redact_boxes(page, [rect & (page.rect * page.derotation_matrix)])
+
+
+def redact_boxes(page, boxes):
     if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
         raise ValueError("Страница содержит другие неподтверждённые области удаления.")
-    page.add_redact_annot(rect, fill=(0, 0, 0), cross_out=False)
-    page.apply_redactions(images=2, graphics=2, text=0)
+    if not boxes:
+        raise ValueError("Выделите область замазки.")
+    for rect in boxes:
+        page.add_redact_annot(rect, fill=(1, 1, 1), cross_out=False)
+    # Keep crossing table borders outside the white patch.
+    page.apply_redactions(images=2, graphics=1, text=0)
+
+
+def whiteout_rows(scope, ranges, count):
+    if scope == 0:
+        return range(count)
+    if scope == 1:
+        return [0]
+    if scope == 2:
+        return [count-1]
+    return sorted({i for group in parse_ranges(ranges, count) for i in group})
+
+
+def whiteout_page(page, zones):
+    # Store percentages in the visible orientation, including rotated crop boxes.
+    bounds = page.rect
+    boxes = []
+    for x, y, right, bottom in zones:
+        if not (0 <= x < right <= 1 and 0 <= y < bottom <= 1):
+            raise ValueError("Область выходит за границы листа.")
+        rect = fitz.Rect(x*bounds.width, y*bounds.height, right*bounds.width, bottom*bounds.height)
+        boxes.append(rect * page.derotation_matrix)
+    redact_boxes(page, boxes)
+
+
+def whiteout_copy(doc, target, zones, scope, ranges, cancelled):
+    if doc.needs_pass:
+        raise ValueError("Сначала снимите пароль с копии документа.")
+    rows = whiteout_rows(scope, ranges, len(doc))
+    for row in rows:
+        if cancelled():
+            return False
+        whiteout_page(doc[row], zones)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        tmp = Path(folder) / "copy.pdf"
+        doc.save(tmp, garbage=4, deflate=True)
+        with fitz.open(tmp) as check:
+            if len(check) != len(doc) or check.is_repaired:
+                raise ValueError("Ошибка проверки копии PDF.")
+        if cancelled():
+            return False
+        _move_new(tmp, target)
+    return True
+
+
+def paint_whiteout(painter, rect, active=True):
+    painter.save()
+    pen = QPen(QColor("#c32844" if active else "#2360c6"), 2, Qt.DashLine)
+    pen.setCosmetic(True)
+    painter.setPen(pen)
+    painter.setBrush(QColor(255, 195, 205, 125) if active else QColor(255, 255, 255, 195))
+    painter.drawRect(rect.normalized())
+    painter.restore()
+
+
+class WhiteoutView(QGraphicsView):
+    updated = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.start = self.end = None
+        self.zones = []
+        self.preview = False
+        self.setMouseTracking(True)
+        self.viewport().setCursor(Qt.CrossCursor)
+        self.setRenderHint(QPainter.SmoothPixmapTransform)
+
+    def point(self, event):
+        p = self.mapToScene(event.position().toPoint())
+        rect = self.sceneRect()
+        return QPointF(max(0., min(rect.width(), p.x())), max(0., min(rect.height(), p.y())))
+
+    def hit(self, point):
+        w, h = self.sceneRect().width(), self.sceneRect().height()
+        for i in reversed(range(len(self.zones))):
+            x, y, right, bottom = self.zones[i]
+            if x*w <= point.x() <= right*w and y*h <= point.y() <= bottom*h:
+                return i
+        return None
+
+    def mousePressEvent(self, event):
+        if self.preview or not self.scene().items() or not self.sceneRect().contains(
+                self.mapToScene(event.position().toPoint())):
+            return
+        pos = self.point(event)
+        index = self.hit(pos)
+        if event.button() == Qt.RightButton and index is not None:
+            del self.zones[index]
+            self.updated.emit()
+        elif event.button() == Qt.LeftButton:
+            self.start = self.end = pos
+            self.moving = index
+            self.viewport().update()
+
+    def shifted(self):
+        x, y, right, bottom = self.zones[self.moving]
+        w, h = self.sceneRect().width(), self.sceneRect().height()
+        dx = max(-x, min(1-right, (self.end.x()-self.start.x())/w))
+        dy = max(-y, min(1-bottom, (self.end.y()-self.start.y())/h))
+        return x+dx, y+dy, right+dx, bottom+dy
+
+    def mouseMoveEvent(self, event):
+        if self.start is not None:
+            self.end = self.point(event)
+            self.viewport().update()
+        elif not self.preview:
+            over = self.hit(self.point(event)) is not None
+            self.viewport().setCursor(Qt.SizeAllCursor if over else Qt.CrossCursor)
+
+    def mouseReleaseEvent(self, event):
+        if self.start is None or event.button() != Qt.LeftButton:
+            return
+        self.end = self.point(event)
+        a, b = self.start, self.end
+        w, h = self.sceneRect().width(), self.sceneRect().height()
+        if self.moving is not None:
+            self.zones[self.moving] = self.shifted()
+        elif abs(a.x()-b.x()) >= 1 and abs(a.y()-b.y()) >= 1:
+            self.zones.append((min(a.x(), b.x())/w, min(a.y(), b.y())/h,
+                               max(a.x(), b.x())/w, max(a.y(), b.y())/h))
+        self.start = self.end = self.moving = None
+        self.updated.emit()
+
+    def drawForeground(self, painter, rect):
+        from PySide6.QtCore import QRectF
+        if self.preview:
+            return
+        w, h = self.sceneRect().width(), self.sceneRect().height()
+        for index, zone in enumerate(self.zones):
+            moving = self.start is not None and self.moving == index
+            x, y, right, bottom = self.shifted() if moving else zone
+            paint_whiteout(painter, QRectF(x*w, y*h, (right-x)*w, (bottom-y)*h), moving)
+        if self.start is not None and self.moving is None:
+            paint_whiteout(painter, QRectF(self.start, self.end))
+
+
+class WhiteoutDialog(QDialog):
+    def __init__(self, parent, files, scope, ranges):
+        super().__init__(parent)
+        self.files, self.scope, self.ranges = files, scope, ranges
+        self.common, self.custom = [], {}
+        self.setWindowTitle("Замазка • выделите одну или несколько областей")
+        self.resize(QSize(950, 820).boundedTo(self.screen().availableGeometry().size()-QSize(30, 60)))
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        layout.addLayout(top)
+        self.file = QComboBox()
+        self.file.setMinimumWidth(140)
+        self.file.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.file.addItems([f.name for f in files])
+        top.addWidget(self.file, 1)
+        self.number = QSpinBox()
+        self.number.setPrefix("Стр. ")
+        top.addWidget(self.number)
+        self.zoom = QComboBox()
+        self.zoom.addItems(["Весь лист", "По ширине", "150 %", "250 %"])
+        top.addWidget(self.zoom)
+        self.individual = QCheckBox("Отдельно для файла")
+        self.individual.setToolTip("Скопировать общие области для этого PDF. Снимите отметку, чтобы вернуть общую разметку.")
+        top.addWidget(self.individual)
+        self.view = WhiteoutView()
+        layout.addWidget(self.view, 1)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        undo = QPushButton("Убрать последнюю")
+        reset = QPushButton("Очистить")
+        self.result = QCheckBox("Показать результат")
+        for widget in (undo, reset, self.result):
+            controls.addWidget(widget)
+        controls.addStretch()
+        cancel = QPushButton("Отмена")
+        self.save = QPushButton(f"Создать копии ({len(files)})")
+        self.save.setObjectName("primary")
+        for button in (undo, reset, cancel, self.save):
+            button.setAutoDefault(False)
+        controls.addWidget(cancel)
+        controls.addWidget(self.save)
+        cancel.clicked.connect(self.reject)
+        self.save.clicked.connect(self.accept)
+        self.file.currentIndexChanged.connect(self.switch)
+        self.number.valueChanged.connect(self.refresh_preview)
+        self.zoom.currentIndexChanged.connect(self.refresh_preview)
+        self.individual.toggled.connect(self.individual_mode)
+        self.result.toggled.connect(self.refresh_preview)
+        self.view.updated.connect(self.update_note)
+        undo.clicked.connect(lambda: self.remove_zone(False))
+        reset.clicked.connect(lambda: self.remove_zone(True))
+        self.switch()
+
+    def zones(self):
+        return self.custom.get(self.file.currentIndex(), self.common)
+
+    def switch(self):
+        i = self.file.currentIndex()
+        self.individual.blockSignals(True)
+        self.individual.setChecked(i in self.custom)
+        self.individual.blockSignals(False)
+        self.file.setToolTip(str(self.files[i]))
+        self.refresh_preview(first=True)
+
+    def individual_mode(self, enabled):
+        i = self.file.currentIndex()
+        if enabled:
+            self.custom[i] = list(self.common)
+        else:
+            self.custom.pop(i, None)
+        self.refresh_preview()
+
+    def remove_zone(self, all_zones):
+        if self.zones():
+            del self.zones()[0 if all_zones else -1:]
+        if self.result.isChecked():
+            self.result.setChecked(False)
+        else:
+            self.refresh_preview()
+
+    def update_note(self):
+        count = len(self.zones())
+        self.view.zones = self.zones()
+        self.view.viewport().update()
+        ready = bool(self.common) or len(self.custom) == len(self.files)
+        self.save.setEnabled(ready and all(self.custom.values()))
+        self.result.setEnabled(bool(count))
+        self.note.setText(f"Областей: {count}  •  " +
+                          ("Отдельная разметка" if self.individual.isChecked() else "Общая разметка") +
+                          ". Координаты пропорциональны листу. Перетащите область или удалите правой кнопкой.")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_preview()
+
+    def refresh_preview(self, *_args, first=False):
+        view = self.view
+        view.start = view.end = view.moving = None
+        view.scene().clear()
+        if not self.zones():
+            self.result.blockSignals(True)
+            self.result.setChecked(False)
+            self.result.blockSignals(False)
+        view.preview = self.result.isChecked()
+        self.save.setEnabled(False)
+        try:
+            with fitz.open(self.files[self.file.currentIndex()]) as doc:
+                if doc.needs_pass:
+                    raise ValueError("Сначала снимите пароль с копии PDF.")
+                rows = whiteout_rows(self.scope, self.ranges, len(doc))
+                self.number.blockSignals(True)
+                self.number.setRange(1, len(doc))
+                if first:
+                    self.number.setValue(rows[0]+1)
+                self.number.blockSignals(False)
+                row = self.number.value()-1
+                page = doc[row]
+                view.preview = self.result.isChecked() or row not in rows
+                if self.result.isChecked() and self.zones() and row in rows:
+                    whiteout_page(page, self.zones())
+                w, h = page.rect.width, page.rect.height
+                scale = min(3., math.sqrt(6_000_000/max(1., w*h)))
+                item = view.scene().addPixmap(qpixmap(page, scale))
+                item.setTransformationMode(Qt.SmoothTransformation)
+                item.setScale(1/scale)
+                view.setSceneRect(0, 0, w, h)
+                view.resetTransform()
+                zoom = self.zoom.currentIndex()
+                if not zoom:
+                    view.fitInView(view.sceneRect(), Qt.KeepAspectRatio)
+                else:
+                    factor = [1., (view.viewport().width()-24)/w, 1.5, 2.5][zoom]
+                    view.scale(factor, factor)
+                view.viewport().setCursor(Qt.ArrowCursor if view.preview else Qt.CrossCursor)
+                self.update_note()
+                if row not in rows:
+                    self.note.setText("Эта страница не входит в выбранный диапазон.")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.note.setText(str(exc))
+
+
+
 
 
 def searchable_copy(doc, rows, target, language, progress, *, recognize=None):
@@ -2016,7 +2308,7 @@ class EditorTab(QWidget):
                                ("Сравнить PDF", self.compare_pdf),
                                ("Направляющие", self.toggle_guides),
                                ("Дублировать выбранный объект", self.duplicate_object),
-                               ("Удалить содержимое области", lambda: self.start_shape("redact")),
+                               ("Замазка • удалить область", lambda: self.start_shape("redact")),
                                ("Восстановить копию", self.recover_copy)):
             tools_menu.addAction(label, handler)
         tools.setMenu(tools_menu)
@@ -3111,6 +3403,11 @@ class EditorTab(QWidget):
                     painter.drawEllipse(QRectF(p, q).normalized())
                 else:
                     painter.drawLine(p, q)
+        if self.shape_mode == "redact" and self.cursor_pt is not None and self.shape_start is None:
+            painter.setPen(QPen(QColor("#c32844"), 2))
+            pt = self.cursor_pt
+            painter.drawLine(pt-QPointF(10, 0), pt+QPointF(10, 0))
+            painter.drawLine(pt-QPointF(0, 10), pt+QPointF(0, 10))
         if self.shape_mode and self.shape_start is not None and self.cursor_pt is not None:
             p, q = self.shape_start*self.zoom, self.cursor_pt
             rect = QRectF(p, q).normalized()
@@ -3119,9 +3416,7 @@ class EditorTab(QWidget):
             painter.setOpacity(self.shape_opacity/100)
             if self.shape_mode == "redact":
                 painter.setOpacity(1)
-                painter.setPen(QPen(QColor("#dc253f"), 2, Qt.DashLine))
-                painter.setBrush(QColor(220, 37, 63, 70))
-                painter.drawRect(rect)
+                paint_whiteout(painter, rect)
             elif self.shape_mode == "oval":
                 painter.drawEllipse(rect)
             elif self.shape_mode == "rect":
@@ -3287,6 +3582,7 @@ class EditorTab(QWidget):
             return
         self.tbtn.setChecked(False)
         self.clear_shape()
+        self.cursor_pt = None
         self.shape_mode, self.shape_start = kind, None
         self.view.setDragMode(QGraphicsView.NoDrag)
         self.notify("Протяните мышью по листу или укажите две точки. Esc — отмена.")
@@ -3328,10 +3624,10 @@ class EditorTab(QWidget):
                 self.cancel_tool()
                 self.notify("Сначала сохраните отдельную незащищённую копию.")
                 return
-            answer = QMessageBox.question(self, "Удалить содержимое области",
-                    "Текст, изображения и пересекающиеся рисунки будут удалены из области. "
-                    "Это не удаляет метаданные или другие копии информации в документе. "
-                    "Продолжить?")
+            answer = QMessageBox.question(self, "Замазка",
+                    "Очистить выделенное место и заполнить белым? Текст и части изображений "
+                    "в области будут удалены. Пересекающие линии могут сохраниться под заливкой. "
+                    "Метаданные и другие копии данных не удаляются.")
             self.cancel_tool()
             if answer != QMessageBox.Yes:
                 return
@@ -5611,6 +5907,7 @@ class BatchTab(QWidget):
             "Экспорт страниц в PNG/JPG",           # 7
             "Извлечение текста (PDF → TXT)",       # 8
             "Редактировать метаданные",            # 9
+            "Замазка • удалить области",           # 10
         ])
         self.mode.currentIndexChanged.connect(
             lambda _: self.opts.setCurrentIndex(self.mode.currentIndex()))
@@ -5640,6 +5937,21 @@ class BatchTab(QWidget):
         self.opts.addWidget(self._page_export_image())
         self.opts.addWidget(self._page_extract_text())
         self.opts.addWidget(self._page_metadata())
+        mask = QWidget()
+        form = QFormLayout(mask)
+        self.mask_scope = QComboBox()
+        self.mask_scope.addItems(["Все страницы", "Первая страница", "Последняя страница", "Диапазон"])
+        form.addRow("Замазка на страницах", self.mask_scope)
+        self.mask_ranges = QLineEdit()
+        self.mask_ranges.setPlaceholderText("Например, 1, 3-5")
+        form.addRow("Номера страниц", self.mask_ranges)
+        form.setRowVisible(self.mask_ranges, False)
+        self.mask_scope.currentIndexChanged.connect(lambda i: form.setRowVisible(self.mask_ranges, i == 3))
+        info = QLabel("Нажмите «Запустить», выделите области мышью и проверьте результат. "
+                      "Копии получат суффикс «_замазка». Белая заливка не гарантирует удаление всех скрытых данных.")
+        info.setWordWrap(True)
+        form.addRow(info)
+        self.opts.addWidget(mask)
         root.addWidget(self.opts)
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("🔍 Фильтр по имени...")
@@ -5934,7 +6246,19 @@ class BatchTab(QWidget):
                 "Установи Arial / DejaVuSans / LiberationSans (или убери кириллицу).")
         overwriting = [f for f in files if (out / f.name).exists()
                        and (out / f.name).resolve() == f.resolve()]
-        if op == 5 and self.unlock.isChecked():
+        mask_plan = {}
+        scope = self.mask_scope.currentIndex()
+        ranges = self.mask_ranges.text().strip()
+        if op == 10:
+            if scope == 3 and not ranges:
+                return QMessageBox.warning(self, "Замазка", "Укажите номера страниц.")
+            dlg = WhiteoutDialog(self, files, scope, ranges)
+            accepted = dlg.exec()
+            dlg.deleteLater()
+            if not accepted:
+                return
+            mask_plan = {path: tuple(dlg.custom.get(i, dlg.common)) for i, path in enumerate(files)}
+        if op == 10 or (op == 5 and self.unlock.isChecked()):
             overwriting = []
         if op != 0 and op not in (7, 8) and overwriting and QMessageBox.question(
                 self, "Перезапись",
@@ -6029,6 +6353,15 @@ class BatchTab(QWidget):
                             w.log.emit(f"Сохранено: {target}")
                         elif doc.needs_pass:
                             raise RuntimeError("защищён паролем")
+                        elif op == 10:
+                            target = out / (p.stem + "_замазка.pdf")
+                            if target.exists():
+                                raise FileExistsError(f"Файл уже существует: {target}")
+                            if not whiteout_copy(doc, target, mask_plan[p], scope, ranges, w.isInterruptionRequested):
+                                w.log.emit("Прервано пользователем")
+                                break
+                            ok += 1
+                            w.log.emit(f"Сохранено: {target}")
                         elif op == 1:
                             for pi, page in enumerate(doc, 1):
                                 label = f"{prefix}{counter['num']:0{digits}d}"
@@ -6298,6 +6631,10 @@ class Main(QMainWindow):
             "В сборку входят русский и английский языки OCR.\n\n"
             "Страницы: извлечение сохраняет один файл, разделение — несколько файлов. "
             "Ctrl+S — сохранить, Ctrl+Z — отменить, Ctrl+F — найти, Esc — отменить инструмент.\n\n"
+            "Замазка: в меню «Инструменты» выберите замазку и протяните мышью по листу. "
+            "Для нескольких PDF укажите страницы в пакетных операциях и нажмите «Запустить». "
+            "Выделите области на образце. Для исключений включите «Отдельно для файла». "
+            "Переключатель «Показать результат» показывает белую заливку.\n\n"
             "Пакетные операции: добавьте файлы, выберите операцию и папку результата. "
             "Для сравнения и конвертации оригиналы не изменяются.")
         layout.addWidget(content)
@@ -6318,7 +6655,7 @@ class Main(QMainWindow):
 
     def change_operation(self, index):
         previous = self.panels.currentWidget()
-        panel = {3:self.stamp, 10:self.rename}.get(index,self.batch)
+        panel = {3:self.stamp, 11:self.rename}.get(index,self.batch)
         if previous is panel:
             return
         pdfs = [f for f in previous.files if f.suffix.lower() in PDF_EXT]
@@ -6944,7 +7281,7 @@ def selftest() -> int:
                 if not (ed.doc is None and (not ed.documents.count())):
                     raise AssertionError('ed.doc is None and (not ed.documents.count())')
                 win.batch.add_paths(paths)
-                win.operation.setCurrentIndex(10)
+                win.operation.setCurrentIndex(11)
                 if not (win.rename.files == paths):
                     raise AssertionError('win.rename.files == paths')
                 win.operation.setCurrentIndex(3)
@@ -7019,8 +7356,8 @@ def selftest() -> int:
         win = Main()
         if not (win.batch.mode.count() == win.batch.opts.count() + 1):
             raise AssertionError('число операций != число страниц настроек')
-        if not (win.batch.mode.count() == 11 and win.tabs.count() == 3):
-            raise AssertionError('win.batch.mode.count() == 11 and win.tabs.count() == 3')
+        if not (win.batch.mode.count() == 12 and win.tabs.count() == 3):
+            raise AssertionError('win.batch.mode.count() == 12 and win.tabs.count() == 3')
         if not ('картинк' in win.batch.mode.itemText(3)):
             raise AssertionError("'картинк' in win.batch.mode.itemText(3)")
         for tab in (win.convert, win.stamp, win.batch):

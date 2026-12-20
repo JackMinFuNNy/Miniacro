@@ -735,6 +735,103 @@ def conversion_error(error):
     return str(error)
 
 
+def page_words(page, language=None):
+    """Return display-independent boxes; never identify a word by its string alone."""
+    if language:
+        scale = min(300/72, math.sqrt(14_000_000/max(1., page.rect.get_area())))
+        layer = page.get_textpage_ocr(language=language, dpi=max(36, int(72*scale)),
+                                      full=True, tessdata=ocr_data(language))
+        native = page_words(page)
+        indexed = {}
+        for record in native:
+            indexed.setdefault(record[1], []).append(record)
+        result = []
+        for word in page.get_text("words", textpage=layer):
+            if not word[4].strip():
+                continue
+            box = fitz.Rect(word[:4])
+            same = [w for w in indexed.get(word[4], ()) if w[0].contains(
+                    fitz.Point((box.x0+box.x1)/2, (box.y0+box.y1)/2)) and "GlyphLess" not in w[2]["font"]]
+            result.append(same[0] if len(same) == 1 else (box, word[4], None))
+        return result
+    result = []
+    for block in page.get_text("rawdict", flags=0)["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                chars = span.pop("chars")
+                span["dir"] = line["dir"]
+                token = []
+                for char in [*chars, None]:
+                    if char and not char["c"].isspace():
+                        token.append(char)
+                    elif token:
+                        box = fitz.Rect(token[0]["bbox"])
+                        for letter in token[1:]:
+                            box |= fitz.Rect(letter["bbox"])
+                        result.append((box, "".join(c["c"] for c in token), span))
+                        token = []
+    return result
+
+
+def change_word(page, word, value, words):
+    box, _, span = word
+    if not value.strip() or len(value) > 500 or not value.isprintable():
+        raise ValueError("Введите слово или число без переноса строки.")
+    if span and span["dir"] != (1., 0.):
+        raise ValueError("Поворот текста не поддерживается. Используйте замазку и надпись.")
+    if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
+        raise ValueError("Сначала подтвердите или уберите области удаления.")
+    if span and "GlyphLess" in span["font"]:
+        raise ValueError("Это скрытый текстовый слой скана. Нажмите OCR и выберите число на изображении.")
+    if not span and page.rotation:
+        raise ValueError("Для замены на скане сначала выровняйте поворот страницы.")
+    font, resource, data, fallback = replacement_font(page, span or {"font": "OCR"}, value)
+    if not all(font.has_glyph(ord(c)) for c in value):
+        raise ValueError("В шрифте отсутствуют нужные символы.")
+    # Inset horizontal edges to avoid deleting adjacent glyphs because of rounding.
+    dx = min(.4, box.width/8)
+    dy = box.height*.28
+    inner = box + (dx, dy, -dx, -dy)
+    right = page.rect.width if not page.rotation else (page.rect*page.derotation_matrix).x1
+    for other in words:
+        if other is word:
+            continue
+        rect = other[0]
+        if inner.intersects(rect):
+            raise ValueError("На этом месте несколько текстовых слоёв. Выберите слово через OCR.")
+        if rect.x0 >= box.x1 and rect.y0 < inner.y1 and rect.y1 > inner.y0:
+            right = min(right, rect.x0-1)
+    if span:
+        y = span["origin"][1]
+        size = span["size"]
+        color = tuple(c/255 for c in fitz.sRGB_to_rgb(span["color"]))
+        for drawing in page.get_drawings():
+            rect = drawing["rect"]
+            if rect.y0 < y < rect.y1:
+                for edge in (rect.x0, rect.x1):
+                    if edge >= box.x1:
+                        right = min(right, edge-1)
+    else:
+        size = box.height/.76
+        color = (0, 0, 0)
+        right = min(right, box.x1+1)
+    available = min(max(box.width, right-box.x0), box.width*1.6)
+    size = min(size, available/max(.001, font.text_length(value, fontsize=1)))
+    if size < 3 or (span and size < span["size"]*.65):
+        raise ValueError("Не хватает места. Дважды нажмите на строку для переноса слов.")
+    if not span:
+        y = box.y1 - max(0., (box.height-size*.76)/2)
+    page.add_redact_annot(inner if span else box, fill=False if span else (1, 1, 1), cross_out=False)
+    if span:
+        rewrite_base_text(page)
+    else:
+        page.apply_redactions(images=2, graphics=0, text=0)
+    if data:
+        page.insert_font(fontname=resource, fontbuffer=data)
+    page.insert_text((box.x0, y), value, fontname=resource, fontsize=size, color=color)
+    return font.name, fallback, size
+
+
 def replacement_font(page, span, text):
     name = span["font"].split("+")[-1]
     def key(value):
@@ -1230,6 +1327,10 @@ class PageView(QGraphicsView):
         super().mouseReleaseEvent(e)
 
     def mouseDoubleClickEvent(self, e):
+        if isinstance(self.owner, EditorTab) and self.owner.word and self.owner.has_ocr():
+            self.owner.word_input.setFocus()
+            self.owner.word_input.selectAll()
+            return
         if isinstance(self.owner, EditorTab) and self.owner.selected_shape:
             self.owner.shape_drag = self.owner.drag_points = None
             self.owner.edit_shape()
@@ -2273,6 +2374,55 @@ class EditorTab(QWidget):
         command(selected, "Удалить фигуру", self.delete_shape, "danger")
         self.shape_panel.hide()
         files.addWidget(self.shape_panel)
+        self.word = self.ocr_key = None
+        self.ocr_words = []
+        self.word_panel = QWidget()
+        words = QHBoxLayout(self.word_panel)
+        words.setContentsMargins(0, 0, 0, 0)
+        self.word_input = QLineEdit()
+        self.word_input.setMaximumWidth(195)
+        self.word_input.setToolTip("Измените выделенное слово или число и нажмите Enter")
+        words.addWidget(self.word_input)
+        self.word_input.returnPressed.connect(self.apply_word)
+        command(words, "Заменить", self.apply_word, "primary")
+        command(words, "Дублировать", self.duplicate_object)
+        self.word_panel.hide()
+        files.addWidget(self.word_panel)
+        self.format_panel = QWidget()
+        fmt = QHBoxLayout(self.format_panel)
+        fmt.setContentsMargins(10, 3, 10, 3)
+        self.label_input = QLineEdit()
+        self.label_input.setPlaceholderText("Текст надписи")
+        self.label_input.setMaximumWidth(280)
+        fmt.addWidget(self.label_input, 1)
+        self.label_font = QFontComboBox()
+        self.label_font.setFixedWidth(150)
+        fmt.addWidget(self.label_font)
+        self.label_size = QSpinBox()
+        self.label_size.setRange(4, 200)
+        self.label_size.setSuffix(" пт")
+        fmt.addWidget(self.label_size)
+        self.label_color = command(fmt, "Цвет", self.pick_label_color)
+        self.label_flags = []
+        for name, tip in (("Ж", "Жирный"), ("К", "Курсив"), ("Ч", "Подчёркнутый")):
+            button = command(fmt, name, self.format_label)
+            button.setCheckable(True)
+            button.setToolTip(tip)
+            button.setFixedWidth(34)
+            self.label_flags.append(button)
+        self.label_alpha = opacity_field()
+        self.label_alpha.setToolTip("Непрозрачность")
+        fmt.addWidget(self.label_alpha)
+        self.label_duplicate = command(fmt, "Дублировать", self.duplicate_object)
+        self.label_input.textEdited.connect(self.format_label)
+        self.label_input.editingFinished.connect(self.reset_blank_label)
+        self.label_size.valueChanged.connect(self.format_label)
+        self.label_font.currentFontChanged.connect(self.format_label)
+        self.label_alpha.valueChanged.connect(self.format_label)
+        self.format_panel.hide()
+        self.loading_label = False
+        root.addWidget(self.format_panel)
+
         selected.setContentsMargins(12, 4, 12, 4)
 
         files.addStretch()
@@ -2301,9 +2451,10 @@ class EditorTab(QWidget):
         tools = QPushButton("Инструменты")
         tools_menu = QMenu(tools)
         for label, handler in (("Найти текст", self.find_text),
-                               ("Заменить строку", self.replace_text),
+                               ("Заменить фрагмент", self.replace_text),
                                ("Заменить исходное изображение", self.replace_original_image),
                                ("OCR: распознать текст", self.ocr_page),
+                               ("OCR: скопировать текст", self.ocr_report),
                                ("OCR: поисковая копия PDF", self.ocr_searchable),
                                ("Сравнить PDF", self.compare_pdf),
                                ("Направляющие", self.toggle_guides),
@@ -2313,7 +2464,8 @@ class EditorTab(QWidget):
             tools_menu.addAction(label, handler)
         tools.setMenu(tools_menu)
         bar.addWidget(tools)
-        self.font_btn = command(bar,"Шрифт",self.edit_text)
+        command(bar, "OCR", self.ocr_page).setToolTip("Распознать слова и числа на скане для редактирования")
+        self.font_btn = command(bar,"Абзац",self.edit_text)
         self.font_btn.hide()
         pages = QPushButton("Страницы")
         menu = QMenu(pages)
@@ -2656,6 +2808,8 @@ class EditorTab(QWidget):
         self._invalidate_pages()
         self.doc.close()
         self.doc = self.path = None
+        self.ocr_words = []
+        self.ocr_key = None
         fitz.TOOLS.store_shrink(100)
 
     def close_document(self, index):
@@ -2877,6 +3031,9 @@ class EditorTab(QWidget):
         self._schedule_thumbs()
 
     def show_page(self, i: int):
+        self.clear_word()
+        if not self.has_ocr():
+            self.ocr_key, self.ocr_words = None, []
         self.clear_shape()
         self.shape_start = None
         self.drop_staged()
@@ -3166,6 +3323,7 @@ class EditorTab(QWidget):
         self.begin_object(data, pm)
 
     def begin_object(self, data, pm, style=None):
+        self.clear_word()
         self.clear_shape()
         self.shape_mode = self.shape_start = None
         self.style = style
@@ -3174,6 +3332,8 @@ class EditorTab(QWidget):
         self.image_data = data
         self.staged_orig = pm
         self.staged = ImageItem(pm)
+        if style:
+            self.show_label(style)
         timer = QTimer(self)
         item = self.staged
         item.setOpacity(.45)
@@ -3241,6 +3401,7 @@ class EditorTab(QWidget):
             self.info.setText("Картинка убрана")
             self.edit_ref = self.style = self.initial = None
             self.font_btn.hide()
+            self.format_panel.hide()
             self.view.viewport().update()
         if not self.text_mode:
             self.view.setDragMode(QGraphicsView.ScrollHandDrag)
@@ -3352,6 +3513,8 @@ class EditorTab(QWidget):
             self.window().statusBar().showMessage(message, 15000)
 
     def cancel_tool(self):
+        self.clear_word()
+        self.ocr_words, self.ocr_key = [], None
         self.clear_shape()
         self.draft_text = self.cursor_pt = None
         self.shape_mode = self.shape_start = None
@@ -3359,9 +3522,186 @@ class EditorTab(QWidget):
         self.cancel_object()
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
 
+    def clear_word(self):
+        self.word = None
+        self.word_panel.hide()
+        self.word_input.clear()
+        self.view.viewport().update()
+
+    def has_ocr(self):
+        return self.ocr_key == (self._revision, self.thumbs.currentRow())
+
+    def select_word(self, pos):
+        self.clear_word()
+        if not self.doc or self.staged or not self.page_bounds.contains(pos):
+            return
+        page = self.doc[self.thumbs.currentRow()]
+        pt = fitz.Point(pos.x()/self.zoom, pos.y()/self.zoom)*page.derotation_matrix
+        words = self.ocr_words if self.has_ocr() else page_words(page)
+        hits = [item for item in words if pt in item[0]]
+        if not hits:
+            if not words:
+                self.notify("Текстовый слой не найден. Нажмите OCR, затем выберите слово.")
+            return
+        self.word = min(hits, key=lambda item: abs((item[0].y0+item[0].y1)/2-pt.y))
+        self.word_input.setText(self.word[1])
+        self.word_panel.show()
+        self.word_input.setFocus()
+        self.word_input.selectAll()
+        self.notify("Выбрано одно совпадение. Введите замену сверху или нажмите «Дублировать».")
+        self.view.viewport().update()
+
+    def apply_word(self):
+        if not self.word or not self.doc:
+            return
+        value = self.word_input.text()
+        if value == self.word[1]:
+            self.word_input.setFocus()
+            self.word_input.selectAll()
+            self.notify("Введите новое значение в поле слева от кнопки «Заменить».")
+            return
+        row = self.thumbs.currentRow()
+        page = self.doc[row]
+        words = self.ocr_words if self.has_ocr() else page_words(page)
+        chosen = next((w for w in words if w[:2] == self.word[:2]), None)
+        if not chosen:
+            self.notify("Страница изменилась. Выберите слово ещё раз.")
+            self.clear_word()
+            return
+        snapshot = self.doc.tobytes(deflate=True)
+        clone = fitz.open(stream=snapshot, filetype="pdf")
+        try:
+            name, fallback, size = change_word(clone[row], chosen, value, words)
+            box = chosen[0] * page.rotation_matrix
+            clip = (box + (-40, -15, max(50, box.width), 15)) & page.rect
+            scale = min(4., 520/clip.width, 160/clip.height)
+            pix = clone[row].get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip)
+            notice = "На скане выделенное место будет очищено белым. " if not chosen[2] else ""
+            if fallback:
+                notice += "Используется другой шрифт. "
+            dialog = QMessageBox(QMessageBox.Question, "Замена одного совпадения",
+                    f"{notice}{name}, {size:.1f} пт. Применить?",
+                    QMessageBox.Yes | QMessageBox.No, self)
+            dialog.setIconPixmap(QPixmap.fromImage(QImage(pix.samples, pix.width, pix.height,
+                                         pix.stride, QImage.Format_RGB888).copy()))
+            answer = dialog.exec()
+            dialog.deleteLater()
+            if answer != QMessageBox.Yes:
+                clone.close()
+                return
+        except (RuntimeError, ValueError, OSError) as exc:
+            clone.close()
+            QMessageBox.warning(self, "Замена", str(exc))
+            return
+        self.doc.close()
+        self.doc = clone
+        self._full_save = True
+        was_ocr = self.has_ocr()
+        self.push_undo(snapshot)
+        if was_ocr:
+            self.ocr_words = [(w[0], value, w[2]) if w is chosen else w for w in words]
+            self.ocr_key = self._revision, row
+        self.show_page(row)
+        self.notify("Изменено одно совпадение. Ctrl+Z — отменить.")
+
+    def show_label(self, style):
+        self.loading_label = True
+        try:
+            self.label_input.setEnabled("\n" not in style[0])
+            self.label_input.setText(style[0].replace("\n", " "))
+            self.label_font.setCurrentFont(QFont(style[1]))
+            self.label_size.setValue(int(style[2]))
+            self.label_ink = QColor(style[3])
+            color_swatch(self.label_color, self.label_ink)
+            for i, button in enumerate(self.label_flags, 4):
+                button.setChecked(bool(style[i]) if len(style)>i else False)
+            self.label_alpha.setValue(style[7] if len(style)>7 else 100)
+            self.label_duplicate.setVisible(bool(self.staged))
+            self.format_panel.show()
+        finally:
+            self.loading_label = False
+
+    def reset_blank_label(self):
+        if not self.label_input.text().strip() and (self.style or self.draft_text):
+            self.label_input.setText((self.style or self.draft_text[2])[0])
+
+    def pick_label_color(self):
+        color = QColorDialog.getColor(self.label_ink, self)
+        if color.isValid():
+            self.label_ink = color
+            color_swatch(self.label_color, color)
+            self.format_label()
+
+    def format_label(self, *_):
+        if self.loading_label or not (self.style or self.draft_text):
+            return
+        old = self.style or self.draft_text[2]
+        text = self.label_input.text() if self.label_input.isEnabled() else old[0]
+        if not text.strip():
+            self.notify("Введите текст надписи.")
+            return
+        style = [text, self.label_font.currentFont().family(), self.label_size.value(),
+                 self.label_ink.name(), *(b.isChecked() for b in self.label_flags), self.label_alpha.value()]
+        try:
+            data, pm = self.text_preview(style)
+        except (RuntimeError, ValueError) as exc:
+            self.notify(str(exc))
+            return
+        if self.staged:
+            corner = self.staged.mapToScene(self.staged.boundingRect().topLeft())
+            factor = self.iw.value()/max(.01, self.staged_orig.width()/3/MM)
+            self.style, self.image_data, self.staged_orig = style, data, pm
+            self.staged.setPixmap(pm)
+            self.lock_ratio.setChecked(True)
+            self.iw.setValue(pm.width()/3/MM*factor)
+            self.resize_staged()
+            self.staged.setPos(self.staged.pos()+corner-self.staged.mapToScene(self.staged.boundingRect().topLeft()))
+            self.status()
+        else:
+            self.draft_text = data, pm, style
+        self.view.viewport().update()
+
     def duplicate_object(self):
+        if self.word and self.doc:
+            box, text, span = self.word
+            flags = span["flags"] if span else 0
+            size = max(4, min(200, round(span["size"] if span else box.height/.76)))
+            family = span["font"].split("+")[-1] if span else self.font().family()
+            style = [text, family, size, "#{:06x}".format(span["color"]) if span else "#000000",
+                     bool(flags & 16), bool(flags & 2), False, 100]
+            try:
+                data, pm = self.text_preview(style)
+            except (ValueError, RuntimeError) as exc:
+                QMessageBox.warning(self, "Дублирование", str(exc))
+                return
+            page = self.doc[self.thumbs.currentRow()]
+            rect = box * page.rotation_matrix
+            self.begin_object(data, pm, style)
+            self.iw.setValue(pm.width()/3/MM)
+            self.resize_staged()
+            x = min(page.rect.width-pm.width()/6, rect.x0+pm.width()/6)
+            y = rect.y1+pm.height()/6+3
+            if y+pm.height()/6 > page.rect.height:
+                y = max(pm.height()/6, rect.y0-pm.height()/6-3)
+            self.staged.setPos(QPointF(x,y)*self.zoom)
+            self.notify("Копия создана. Перетащите её и нажмите «Применить».")
+            return
+        if self.selected_shape and self.doc:
+            _, kind, a, b, color, width, opacity = self.selected_shape
+            row = self.thumbs.currentRow()
+            page = self.doc[row]
+            bounds = page.rect * page.derotation_matrix
+            dx = 10 if max(a[0], b[0])+10 <= bounds.x1 else -10
+            dy = 10 if max(a[1], b[1])+10 <= bounds.y1 else -10
+            snapshot = self.doc.tobytes(deflate=True)
+            draw_pdf_shape(page, kind, fitz.Point(a[0]+dx, a[1]+dy), fitz.Point(b[0]+dx, b[1]+dy),
+                           color, width, opacity)
+            self.push_undo(snapshot)
+            self.show_page(row)
+            self.activate_shape(list(shape_records(page))[-1])
+            return
         if not self.staged or not self.doc:
-            self.notify("Выберите надпись или изображение MiniAcro.")
+            self.notify("Нажмите на слово, число, надпись или картинку. Для скана сначала нажмите OCR.")
             return
         data, pixmap, style = self.image_data, self.staged_orig, self.style
         center = self.staged.pos()
@@ -3375,7 +3715,12 @@ class EditorTab(QWidget):
         self.ih.setValue(height)
         self.angle.setValue(angle)
         self.lock_ratio.setChecked(locked)
-        self.staged.setPos(center + QPointF(12, 12)*self.zoom)
+        offset = QPointF(12, 12)*self.zoom
+        if center.x()+offset.x()+self.staged.sceneBoundingRect().width()/2 > self.page_bounds.width():
+            offset.setX(-offset.x())
+        if center.y()+offset.y()+self.staged.sceneBoundingRect().height()/2 > self.page_bounds.height():
+            offset.setY(-offset.y())
+        self.staged.setPos(center + offset)
         self.status()
 
     def paint_tools(self, painter):
@@ -3383,6 +3728,20 @@ class EditorTab(QWidget):
 
         painter.save()
         painter.setClipRect(self.page_bounds)
+        if self.word or self.has_ocr():
+            painter.save()
+            matrix = self.doc[self.thumbs.currentRow()].rotation_matrix
+            for hit in self.ocr_words if self.has_ocr() else [self.word]:
+                box = hit[0]*matrix
+                r = QRectF(box.x0*self.zoom, box.y0*self.zoom, box.width*self.zoom, box.height*self.zoom)
+                if self.word is hit:
+                    painter.fillRect(r, QColor(35, 122, 245, 60))
+                    painter.setPen(QPen(QColor("#1665cc"), 2))
+                    painter.drawRect(r)
+                else:
+                    painter.setPen(QPen(QColor(0, 153, 135, 160), 1))
+                    painter.drawLine(r.bottomLeft(), r.bottomRight())
+            painter.restore()
         if self.selected_shape:
             _, _, a, b, *_ = self.selected_shape
             p, q = self.display_points(a, b)
@@ -3450,6 +3809,7 @@ class EditorTab(QWidget):
         return [p, q, QPointF(p.x(), q.y()), QPointF(q.x(), p.y())]
 
     def activate_shape(self, record):
+        self.clear_word()
         self.selected_shape = record
         _, _, _, _, rgb, width, opacity = record
         color_swatch(self.stroke_color, QColor.fromRgbF(*rgb))
@@ -3578,6 +3938,7 @@ class EditorTab(QWidget):
         self.show_page(row)
 
     def start_shape(self, kind):
+        self.clear_word()
         if not self._need() or not self.commit_image():
             return
         self.tbtn.setChecked(False)
@@ -3822,8 +4183,25 @@ class EditorTab(QWidget):
         if isinstance(point, QPointF):
             pos = fitz.Point(point.x()/self.zoom, point.y()/self.zoom)*page.derotation_matrix
             return self.inline_text(self.thumbs.currentRow(), pos)
+        if self.word:
+            self.word_input.setFocus()
+            self.word_input.selectAll()
+            self.notify("Введите новое значение в поле сверху и нажмите Enter.")
+            return
         old, ok = QInputDialog.getText(self, "Замена", "Фрагмент на текущей странице:")
         if not ok or not old.strip():
+            return
+        matches = page.search_for(old)
+        if len(matches) > 1:
+            self.show_page(self.thumbs.currentRow())
+            for match in matches:
+                box = match * page.rotation_matrix
+                mark = self.scene.addRect(box.x0*self.zoom, box.y0*self.zoom, box.width*self.zoom,
+                                          box.height*self.zoom, QPen(QColor("#cc8700")))
+                mark.setBrush(QColor(255, 202, 44, 80))
+            first = matches[0]*page.rotation_matrix
+            self.view.centerOn(first.x0*self.zoom, first.y0*self.zoom)
+            self.notify(f"Совпадений: {len(matches)}. Нажмите на нужное слово или число.")
             return
         new, ok = QInputDialog.getText(self, "Замена", "Новый текст:", text=old)
         if not ok or not new.strip():
@@ -3903,17 +4281,40 @@ class EditorTab(QWidget):
     def ocr_page(self):
         if not self._need() or not self.commit_image():
             return
-        lang, ok = QInputDialog.getItem(self, "OCR", "Язык:", ["rus+eng", "eng", "rus"], 0, False)
-        if not ok:
-            return
+        self.cancel_tool()
+        row = self.thumbs.currentRow()
+        self.notify("Распознавание страницы…")
+        self.info.repaint()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            page = self.doc[self.thumbs.currentRow()]
-            textpage = page.get_textpage_ocr(language=lang, dpi=220, full=True, tessdata=ocr_data(lang))
-            result = page.get_text(textpage=textpage)
+            words = page_words(self.doc[row], "rus+eng")
         except (RuntimeError, ValueError, OSError) as exc:
+            QApplication.restoreOverrideCursor()
+            self.notify("Ошибка OCR: " + str(exc))
             QMessageBox.warning(self, "OCR", "Распознавание не выполнено.\n" + str(exc))
             return
-        self.show_report("Распознанный текст (можно скопировать)", result)
+        QApplication.restoreOverrideCursor()
+        if not words:
+            self.notify("OCR не нашёл слов на странице.")
+            QMessageBox.information(self, "OCR", "Слова не найдены. Проверьте качество и поворот скана.")
+            return
+        self.ocr_words = words
+        self.ocr_key = self._revision, row
+        self.view.viewport().update()
+        self.notify(f"OCR: найдено слов и чисел — {len(words)}. Нажмите на подчёркнутое слово.")
+
+    def ocr_report(self):
+        if not self.has_ocr():
+            self.ocr_page()
+        if self.has_ocr():
+            lines = []
+            previous = None
+            for box, value, _ in self.ocr_words:
+                if previous is None or box.x0 < previous.x0 or box.y0 >= previous.y1:
+                    lines.append([])
+                lines[-1].append(value)
+                previous = box
+            self.show_report("Распознанный текст", "\n".join(" ".join(line) for line in lines))
 
     def ocr_searchable(self):
         if not self._need() or not self.commit_image():
@@ -4140,17 +4541,22 @@ class EditorTab(QWidget):
             self.tbtn.setChecked(False)
             return
         self.text_mode = on
+        self.clear_word()
         self.clear_shape()
         if on:
-            if not self.doc:
+            if not self._need():
                 self.tbtn.setChecked(False)
                 return
-            self.edit_text()
-            if not self.draft_text:
-                self.tbtn.setChecked(False)
-                return
+            style = ["Текст", self.font().family(), 14, "#000000", False, False, False, 100]
+            self.draft_text = (*self.text_preview(style), style)
+            self.show_label(style)
+            self.label_input.setFocus()
+            self.label_input.selectAll()
+            self.notify("Введите надпись сверху, настройте шрифт и нажмите на лист.")
         else:
             self.draft_text = None
+            if not self.staged:
+                self.format_panel.hide()
         self.view.viewport().update()
         self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
 
@@ -4159,6 +4565,9 @@ class EditorTab(QWidget):
             self.shape_click(pt)
             return
         if self.text_mode and self.doc and self.page_bounds.contains(pt):
+            if not self.label_input.text().strip():
+                self.notify("Сначала введите надпись.")
+                return
             draft = self.draft_text
             self.tbtn.setChecked(False)
             if draft:
@@ -4168,6 +4577,8 @@ class EditorTab(QWidget):
                 self.resize_staged()
                 self.staged.setPos(pt + QPointF(pm.width()/6, pm.height()/6)*self.zoom)
                 self.status()
+        elif self.doc and not self.staged and not self.text_mode:
+            self.select_word(pt)
 
     def text_preview(self, style):
         data = lettering(style)
@@ -4211,6 +4622,7 @@ class EditorTab(QWidget):
             self.notify("Наведите надпись на лист и щёлкните для размещения. Esc — отмена.")
             return
         if self.staged:
+            self.show_label(style)
             self.style, self.image_data, self.staged_orig = style, data, pm
             center = self.staged.pos()
             self.staged.setPixmap(pm)
@@ -6624,7 +7036,9 @@ class Main(QMainWindow):
             "Редактор PDF\nОткройте PDF или перетащите файл. Колесо мыши листает страницы "
             "при достижении края. Ctrl+колесо, кнопки и поле процентов меняют масштаб.\n\n"
             "Страницы → Повышенная чёткость: после прокрутки уточняется видимая часть листа. Для сканов качество зависит от оригинала.\n\n"
-            "Текст и изображения: выберите инструмент, нажмите на страницу. "
+            "Нажмите на слово или число один раз. Вверху введите замену и нажмите Enter либо выберите «Дублировать». "
+            "Для скана сначала нажмите OCR и выберите подчёркнутое слово.\n\n"
+            "Для надписи нажмите «Текст», введите её сверху, задайте шрифт и цвет, щёлкните на листе. "
             "После выделения доступны размеры, поворот и свойства. Перетащите фигуру за контур, а для изменения размера потяните за маркер. Цвет, толщину и непрозрачность можно изменить на верхней панели.\nДважды нажмите на текст, чтобы изменить абзац. Проверьте результат и нажмите Ctrl+Enter. В меню «Страницы» можно включить непрерывную прокрутку.\n\n"
             "Инструменты: поиск текста, замена фрагмента строки, OCR всего PDF или выбранных страниц, сравнение "
             "документов, направляющие и восстановление копии. Перенос слов работает в однородных горизонтальных абзацах. "
@@ -7398,6 +7812,17 @@ def desktop_check(app, win):
                                           dpi=180, full=True)
             if "TEST" not in page.get_text(textpage=layer):
                 raise RuntimeError("Bundled OCR smoke test failed")
+            numbers = sample.new_page(width=340, height=100)
+            numbers.insert_text((30, 60), "123 123 123", fontsize=30)
+            bitmap = numbers.get_pixmap(matrix=fitz.Matrix(3, 3)).tobytes()
+            scan = sample.new_page(width=340, height=100)
+            scan.insert_image(scan.rect, stream=bitmap)
+            words = page_words(scan, "rus+eng")
+            if [w[1] for w in words] != ["123"]*3:
+                raise RuntimeError("OCR did not locate repeated numbers")
+            change_word(scan, words[1], "555", words)
+            if "555" not in scan.get_text():
+                raise RuntimeError("Cannot replace recognized number")
     """Проверка собранной программы с настоящим окном и временным документом."""
     from docx import Document
     from PIL import Image

@@ -1,4 +1,5 @@
 import os
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -99,6 +100,10 @@ def test_real_ocr(editor, monkeypatch):
     assert not e.doc[1].get_text()
     button = next(b for b in e.findChildren(m.QPushButton) if b.text() == "OCR")
     button.click()
+    deadline = time.monotonic()+30
+    while e.ocr_task and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert e.ocr_task is None
     assert [w[1] for w in e.ocr_words] == ["123"]*3
     click(e, 105, 73)
     assert e.word is e.ocr_words[1]

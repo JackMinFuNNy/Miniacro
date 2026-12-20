@@ -735,11 +735,127 @@ def conversion_error(error):
     return str(error)
 
 
+OCR_TIMEOUT = 90
+
+
+def run_ocr_process(channel, source, rows, language, output):
+    """Own the MuPDF document in a separate process, including rasterization."""
+    os.environ["OMP_THREAD_LIMIT"] = "2"
+    os.environ["OMP_NUM_THREADS"] = "2"
+
+    def send(kind, value):
+        channel.send_bytes(json.dumps([kind, value], ensure_ascii=False).encode("utf-8"))
+
+    def progress(index):
+        send("page", index)
+        return True
+
+    try:
+        doc = fitz.open(stream=source, filetype="pdf") if isinstance(source, bytes) else fitz.open(source)
+        with doc:
+            if output:
+                searchable_copy(doc, rows, output, language, progress)
+            else:
+                progress(0)
+                words = page_words(doc[rows[0]], language)
+                for i in range(0, len(words), 64):
+                    send("words", [(list(box), value, span) for box, value, span in words[i:i+64]])
+        send("done", None)
+    except (RuntimeError, ValueError, OSError, MemoryError, IndexError) as exc:
+        send("error", f"{type(exc).__name__}: {exc}")
+    finally:
+        channel.close()
+
+
+class OcrTask:
+    """Only the main process can publish an output file or update the editor."""
+    def __init__(self, editor, rows, language, target, report):
+        self.key = editor._revision, editor.thumbs.currentRow()
+        self.target, self.report = target, report
+        self.rows = rows
+        self.language = language
+        self.words = []
+        self.index = -1
+        self.started = self.last_progress = time.monotonic()
+        self.process = self.reader = self.folder = self.output = None
+        self.complete = False
+
+    def start(self, editor):
+        import multiprocessing
+        ctx = multiprocessing.get_context("spawn")
+        rows = self.rows
+        if self.target:
+            self.folder = tempfile.TemporaryDirectory(dir=self.target.parent)
+            self.output = Path(self.folder.name) / "result.pdf"
+        doc = editor.doc
+        if doc.name and not doc.is_dirty and not editor._protected and Path(doc.name).is_file():
+            source = str(Path(doc.name).resolve())
+        elif not self.target:
+            # Never write an unlocked copy of a protected page to disk.
+            with fitz.open() as part:
+                part.insert_pdf(doc, from_page=rows[0], to_page=rows[0])
+                source = part.tobytes()
+            rows = [0]
+        else:
+            source = Path(self.folder.name) / "input.pdf"
+            doc.save(source)
+        self.reader, writer = ctx.Pipe(duplex=False)
+        try:
+            self.process = ctx.Process(target=run_ocr_process,
+                                       args=(writer, source, rows, self.language, self.output),
+                                       daemon=True)
+            self.process.start()
+        finally:
+            writer.close()
+
+    def poll(self):
+        for _ in range(16):
+            if self.complete or not self.reader.poll():
+                break
+            try:
+                kind, value = json.loads(self.reader.recv_bytes())
+            except EOFError as exc:
+                raise RuntimeError("Процесс OCR завершился без результата.") from exc
+            self.last_progress = time.monotonic()
+            if kind == "page":
+                self.index = value
+            elif kind == "words":
+                for box, word, span in value:
+                    if span:
+                        span["dir"] = tuple(span["dir"])
+                    self.words.append((fitz.Rect(box), word, span))
+            elif kind == "error":
+                raise RuntimeError(value)
+            elif kind == "done":
+                self.complete = True
+        if time.monotonic()-self.last_progress >= OCR_TIMEOUT:
+            raise TimeoutError(f"Нет ответа от OCR {OCR_TIMEOUT} с. Обработка остановлена.")
+        if self.complete and not self.process.is_alive():
+            if self.process.exitcode:
+                raise RuntimeError(f"Процесс OCR завершился с кодом {self.process.exitcode}.")
+            return True
+        return False
+
+    def close(self):
+        if self.process and self.process.pid is not None:
+            if self.process.is_alive():
+                self.process.kill()
+            self.process.join(timeout=1)
+            if not self.process.is_alive():
+                self.process.close()
+        if self.reader:
+            self.reader.close()
+        if self.folder:
+            self.folder.cleanup()
+
+
 def page_words(page, language=None):
     """Return display-independent boxes; never identify a word by its string alone."""
     if language:
-        scale = min(300/72, math.sqrt(14_000_000/max(1., page.rect.get_area())))
-        layer = page.get_textpage_ocr(language=language, dpi=max(36, int(72*scale)),
+        dpi = min(300, int(72*math.sqrt(10_000_000/max(1., page.rect.get_area()))))
+        if dpi < 1:
+            raise ValueError("Слишком большой формат страницы для OCR.")
+        layer = page.get_textpage_ocr(language=language, dpi=dpi,
                                       full=True, tessdata=ocr_data(language))
         native = page_words(page)
         indexed = {}
@@ -2464,7 +2580,8 @@ class EditorTab(QWidget):
             tools_menu.addAction(label, handler)
         tools.setMenu(tools_menu)
         bar.addWidget(tools)
-        command(bar, "OCR", self.ocr_page).setToolTip("Распознать слова и числа на скане для редактирования")
+        self.ocr_button = command(bar, "OCR", self.ocr_page)
+        self.ocr_button.setToolTip("Распознать слова и числа на скане для редактирования")
         self.font_btn = command(bar,"Абзац",self.edit_text)
         self.font_btn.hide()
         pages = QPushButton("Страницы")
@@ -2483,6 +2600,20 @@ class EditorTab(QWidget):
         bar.addStretch()
         command(bar,"Сохранить как",self.save_as)
         command(bar,"Сохранить",self.save,"primary")
+        self.ocr_task = None
+        self.ocr_timer = QTimer(self)
+        self.ocr_timer.setInterval(80)
+        self.ocr_timer.timeout.connect(self.poll_ocr)
+        self.ocr_panel = QWidget()
+        progress = QHBoxLayout(self.ocr_panel)
+        progress.setContentsMargins(12, 4, 12, 4)
+        self.ocr_label = QLabel()
+        progress.addWidget(self.ocr_label)
+        self.ocr_progress = QProgressBar()
+        progress.addWidget(self.ocr_progress, 1)
+        self.ocr_cancel = command(progress, "Отменить OCR", lambda: self.stop_ocr())
+        self.ocr_panel.hide()
+        root.addWidget(self.ocr_panel)
         self.image_bar = QWidget()
         self.image_bar.setObjectName("properties")
         controls = self.controls = QBoxLayout(QBoxLayout.TopToBottom,self.image_bar)
@@ -2792,6 +2923,7 @@ class EditorTab(QWidget):
                 self.track_document(self.path)
 
     def _release_document(self):
+        self.stop_ocr(None)
         self.animation.stop()
         self.view.resetTransform()
         self._thumb_timer.stop()
@@ -4278,34 +4410,88 @@ class EditorTab(QWidget):
         self.push_undo(snapshot)
         self.show_page(row)
 
-    def ocr_page(self):
-        if not self._need() or not self.commit_image():
+    def stop_ocr(self, message="Распознавание отменено"):
+        task, self.ocr_task = self.ocr_task, None
+        self.ocr_timer.stop()
+        self.ocr_panel.hide()
+        self.ocr_button.setEnabled(True)
+        if task:
+            try:
+                task.close()
+            except (OSError, ValueError):
+                LOG.warning("OCR cleanup failed", exc_info=True)
+            if message:
+                self.notify(message)
+
+    def start_ocr(self, rows, language, target=None, report=False):
+        if self.ocr_task:
+            self.notify("OCR уже выполняется. Дождитесь результата или нажмите «Отменить OCR».")
             return
-        self.cancel_tool()
-        row = self.thumbs.currentRow()
-        self.notify("Распознавание страницы…")
-        self.info.repaint()
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.ocr_task = OcrTask(self, rows, language, target, report)
+        self.ocr_label.setText("OCR • Подготовка документа")
+        self.ocr_progress.setRange(0, 0)
+        self.ocr_button.setEnabled(False)
+        self.ocr_panel.show()
+        self.ocr_timer.start()
+
+    def poll_ocr(self):
+        task = self.ocr_task
+        if not task:
+            return
+        if not self.doc or task.key[0] is not self._revision or (
+                not task.target and task.key[1] != self.thumbs.currentRow()):
+            self.stop_ocr("OCR отменён — страница или документ изменились.")
+            return
         try:
-            words = page_words(self.doc[row], "rus+eng")
-        except (RuntimeError, ValueError, OSError) as exc:
-            QApplication.restoreOverrideCursor()
-            self.notify("Ошибка OCR: " + str(exc))
-            QMessageBox.warning(self, "OCR", "Распознавание не выполнено.\n" + str(exc))
+            if task.process is None:
+                task.start(self)
+                return
+            done = task.poll()
+            seconds = int(time.monotonic()-task.started)
+            if task.index < 0:
+                status = "Запуск распознавания"
+            elif task.index == len(task.rows):
+                status = "Проверка копии"
+            else:
+                status = f"Страница {task.rows[task.index]+1}"
+                if len(task.rows) > 1:
+                    status += f"  •  {task.index+1} из {len(task.rows)}"
+                    self.ocr_progress.setRange(0, len(task.rows))
+                    self.ocr_progress.setValue(task.index)
+            self.ocr_label.setText(f"OCR  •  {status}  •  {seconds} с")
+            if not done:
+                return
+            if task.target:
+                _move_new(task.output, task.target)
+                self.stop_ocr("Поисковая копия сохранена: " + task.target.name)
+                return
+        except (OSError, RuntimeError, ValueError, MemoryError) as exc:
+            LOG.warning("OCR failed", exc_info=True)
+            self.stop_ocr("Ошибка OCR: " + str(exc))
+            QMessageBox.warning(self, "OCR", str(exc))
             return
-        QApplication.restoreOverrideCursor()
-        if not words:
+        self.stop_ocr(None)
+        if not task.words:
             self.notify("OCR не нашёл слов на странице.")
             QMessageBox.information(self, "OCR", "Слова не найдены. Проверьте качество и поворот скана.")
             return
-        self.ocr_words = words
-        self.ocr_key = self._revision, row
+        self.ocr_words = task.words
+        self.ocr_key = task.key
         self.view.viewport().update()
-        self.notify(f"OCR: найдено слов и чисел — {len(words)}. Нажмите на подчёркнутое слово.")
+        self.notify(f"OCR: найдено слов и чисел — {len(task.words)}. Нажмите на подчёркнутое слово.")
+        if task.report:
+            self.ocr_report()
+
+    def ocr_page(self, *, report=False):
+        if not self._need() or not self.commit_image():
+            return
+        self.cancel_tool()
+        self.start_ocr([self.thumbs.currentRow()], "rus+eng", report=report)
 
     def ocr_report(self):
         if not self.has_ocr():
-            self.ocr_page()
+            self.ocr_page(report=True)
+            return
         if self.has_ocr():
             lines = []
             previous = None
@@ -4343,26 +4529,7 @@ class EditorTab(QWidget):
         if target.exists() or (self.path and target.resolve() == self.path.resolve()):
             QMessageBox.warning(self, "OCR", "Выберите новое имя; существующий файл не заменяется.")
             return
-        from PySide6.QtWidgets import QProgressDialog
-        bar = QProgressDialog("Распознавание страниц", "Отмена", 0, len(rows), self)
-        bar.setWindowModality(Qt.ApplicationModal)
-        bar.setAutoReset(False)
-        bar.setMinimumDuration(0)
-
-        def progress(index):
-            bar.setValue(index)
-            return not bar.wasCanceled()
-
-        try:
-            if not searchable_copy(self.doc, rows, target, lang, progress):
-                self.notify("Распознавание отменено")
-                return
-        except (RuntimeError, ValueError, OSError) as exc:
-            QMessageBox.warning(self, "OCR", "Не удалось создать поисковую копию.\n" + str(exc))
-            return
-        finally:
-            bar.close()
-        self.notify("Поисковая копия сохранена: " + target.name)
+        self.start_ocr(rows, lang, target=target)
 
     def show_report(self, title, result):
         dialog = QDialog(self)
@@ -7232,6 +7399,7 @@ class Main(QMainWindow):
         if not self.editor.confirm_close():
             e.ignore()
             return
+        self.editor.stop_ocr(None)
         self.editor.clear_recovery()
         super().closeEvent(e)
 
@@ -7817,7 +7985,18 @@ def desktop_check(app, win):
             bitmap = numbers.get_pixmap(matrix=fitz.Matrix(3, 3)).tobytes()
             scan = sample.new_page(width=340, height=100)
             scan.insert_image(scan.rect, stream=bitmap)
-            words = page_words(scan, "rus+eng")
+            probe = EditorTab()
+            probe.doc = sample
+            probe.refresh(2)
+            probe.ocr_page()
+            deadline = time.monotonic()+45
+            while probe.ocr_task and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.02)
+            probe.stop_ocr(None)
+            words = probe.ocr_words
+            probe.doc = None
+            probe.deleteLater()
             if [w[1] for w in words] != ["123"]*3:
                 raise RuntimeError("OCR did not locate repeated numbers")
             change_word(scan, words[1], "555", words)

@@ -885,16 +885,20 @@ class OcrTask:
                 raise RuntimeError(value)
             elif kind == "done":
                 self.complete = True
-        if time.monotonic()-self.last_progress >= OCR_TIMEOUT:
-            raise TimeoutError(f"Нет ответа от OCR {OCR_TIMEOUT} с. Обработка остановлена.")
-        if self.complete and not self.process.is_alive():
-            if self.process.exitcode:
+        # "done" is sent after the document is closed and all results are ready.
+        # Frozen worker teardown can stall independently of successful OCR.
+        if self.complete:
+            if not self.process.is_alive() and self.process.exitcode:
                 raise RuntimeError(f"Процесс OCR завершился с кодом {self.process.exitcode}.")
             return True
+        if time.monotonic()-self.last_progress >= OCR_TIMEOUT:
+            raise TimeoutError(f"Нет ответа от OCR {OCR_TIMEOUT} с. Обработка остановлена.")
         return False
 
     def close(self):
         if self.process and self.process.pid is not None:
+            if self.complete:
+                self.process.join(timeout=.1)
             if self.process.is_alive():
                 self.process.kill()
             self.process.join(timeout=1)

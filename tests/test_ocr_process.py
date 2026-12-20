@@ -169,3 +169,21 @@ def test_recognize_unsaved_bilingual_scan(editor, tmp_path):
     assert not e.errors
     assert [word for _, word, _ in e.ocr_words] == ["ПРОТОКОЛ", "12345"]
     assert e.has_ocr() and e.ocr_button.isEnabled()
+
+
+def result_then_stalled(channel, *_):
+    channel.send_bytes(b'["page",0]')
+    channel.send_bytes(b'["words",[[[10,10,50,30],"12345",null]]]')
+    channel.send_bytes(b'["done",null]')
+    time.sleep(120)
+
+
+def test_publish_result_without_waiting_for_worker_shutdown(editor, monkeypatch):
+    e = editor
+    monkeypatch.setattr(m, "run_ocr_process", result_then_stalled)
+    e.ocr_page()
+    wait_until(lambda: e.ocr_task is None or e.ocr_task.complete)
+    QTest.qWait(500)
+    assert e.ocr_task is None and e.ocr_button.isEnabled()
+    assert [word for _, word, _ in e.ocr_words] == ["12345"]
+    assert e.has_ocr() and not e.errors

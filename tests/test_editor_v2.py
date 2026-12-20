@@ -221,3 +221,79 @@ def test_formatted_cyrillic_roundtrip(qt):
     with fitz.open(stream=data, filetype="pdf") as pdf:
         assert pdf[0].get_text().strip() == "Привет"
         assert not pdf[0].get_images()
+
+
+def test_ocr_selection_cancel_and_collision(tmp_path):
+    target = tmp_path / "out.pdf"
+    with fitz.open() as doc:
+        for i in range(3):
+            doc.new_page(width=120+i*10, height=150).insert_text((10, 25), str(i))
+        def fake(pix, lang):
+            with fitz.open() as layer:
+                layer.new_page().insert_text((30, 40), lang)
+                return layer.tobytes()
+        assert not m.searchable_copy(doc, [2, 0], target, "eng", lambda i: i == 0, recognize=fake)
+        assert not target.exists()
+        assert m.searchable_copy(doc, [2, 0], target, "eng", lambda i: True, recognize=fake)
+        with fitz.open(target) as output:
+            assert [p.rect.width for p in output] == [140, 120]
+            assert all("eng" in p.get_text() for p in output)
+        before = target.read_bytes()
+        with pytest.raises(FileExistsError):
+            m.searchable_copy(doc, [1], target, "eng", lambda i: True, recognize=fake)
+        assert target.read_bytes() == before
+
+
+def test_diff_overlay():
+    with fitz.open() as a, fitz.open() as b:
+        a.new_page(width=100, height=100)
+        b.new_page(width=100, height=100).draw_rect((10, 10, 30, 30), fill=(0, 0, 0))
+        left, right, diff = m.difference_preview(a[0], b[0])
+        assert diff.getpixel((40, 40)) == (225, 22, 65)
+        assert left.getpixel((40, 40)) != right.getpixel((40, 40))
+
+
+def test_partial_replacement():
+    with fitz.open() as doc:
+        p = doc.new_page()
+        p.insert_text((20, 40), "Meter 12345")
+        m.replace_simple_span(p, "12345", "999")
+        assert p.get_text().strip() == "Meter 999"
+
+
+def test_editable_shape_roundtrip():
+    with fitz.open() as doc:
+        p = doc.new_page()
+        m.draw_pdf_shape(p, "rect", fitz.Point(10, 20), fitz.Point(100, 120), (1, 0, 0), 2)
+        with fitz.open(stream=doc.tobytes(garbage=4), filetype="pdf") as restored:
+            page = restored[0]
+            record, = m.shape_records(page)
+            assert record[1] == "rect"
+            m.detach(page, record[0])
+            assert not page.get_drawings()
+
+
+def test_neighbors_and_staged_recovery(qt, tmp_path):
+    path = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        for i in range(4):
+            doc.new_page()
+        doc.save(path)
+    editor = m.EditorTab()
+    editor.open_pdf(path)
+    editor.toggle_flow(True)
+    assert editor.activate_neighbor(editor.neighbors[1].center())
+    assert editor.thumbs.currentRow() == 1
+    assert set(editor.neighbors) == {0, 2}
+    style = ["Draft", "Sans", 14, "#124dcc"]
+    editor.begin_object(*editor.text_preview(style), style)
+    editor.staged.setPos(QPointF(220, 200))
+    with fitz.open(stream=editor.recovery_data(), filetype="pdf") as recovered:
+        assert "Draft" in recovered[1].get_text()
+        assert list(m.object_records(recovered[1]))
+    assert editor.pending()
+    assert not editor.doc[1].get_text()
+    editor.cancel_object()
+    editor.doc.close()
+    editor.doc = None
+    editor.close()

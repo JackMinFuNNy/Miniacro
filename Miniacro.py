@@ -933,7 +933,7 @@ class PageView(QGraphicsView):
         pts = self.handles()
         if isinstance(self.owner, EditorTab) and self.owner.guides:
             painter.save()
-            r = self.sceneRect()
+            r = getattr(self.owner, "page_bounds", self.sceneRect())
             painter.setPen(QPen(QColor("#6680a8"), 0, Qt.DashLine))
             for fraction in (0.25, 0.5, 0.75):
                 painter.drawLine(QPointF(r.width()*fraction, 0),
@@ -966,6 +966,9 @@ class PageView(QGraphicsView):
             self.owner.select_object(self.mapToScene(e.position().toPoint()))
         if isinstance(self.owner, EditorTab) and self.owner.staged and self.owner.style:
             self.owner.edit_text()
+            return
+        if isinstance(self.owner, EditorTab) and self.owner.doc and not self.owner.staged:
+            self.owner.replace_text(self.mapToScene(e.position().toPoint()))
             return
         super().mouseDoubleClickEvent(e)
 
@@ -1000,6 +1003,11 @@ class PageView(QGraphicsView):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             pos = self.mapToScene(e.position().toPoint())
+            if isinstance(self.owner, EditorTab) and self.owner.flow:
+                if self.owner.activate_neighbor(pos):
+                    return
+                if self.owner.doc and not self.owner.page_bounds.contains(pos):
+                    return
             if isinstance(self.owner, EditorTab) and self.owner.shape_mode:
                 self.owner.canvas_click(pos)
                 return
@@ -1023,6 +1031,10 @@ class PageView(QGraphicsView):
         elif isinstance(self.owner, EditorTab) and self.owner.doc and delta:
             bar = self.verticalScrollBar()
             direction = 1 if delta < 0 else -1
+            if self.owner.flow and not self.owner.staged:
+                super().wheelEvent(e)
+                self.owner.activate_neighbor(self.mapToScene(self.viewport().rect().center()))
+                return
             if (direction > 0 and bar.value() == bar.maximum()
                     or direction < 0 and bar.value() == bar.minimum()):
                 old = self.owner.thumbs.currentRow()
@@ -1094,6 +1106,8 @@ class PageInfo(QLabel):
 
 def draw_pdf_shape(page, kind, start, end, color, width):
     """Add native vector paths, independent of display zoom."""
+    if abs(end-start) < .01:
+        raise ValueError("Укажите две разные точки")
     if kind not in {"line", "rect", "oval", "arrow"}:
         raise ValueError("Неизвестная фигура")
     if kind in {"line", "arrow"}:
@@ -1115,6 +1129,10 @@ def draw_pdf_shape(page, kind, start, end, color, width):
             raise ValueError("Фигура имеет нулевой размер")
         (page.draw_rect if kind == "rect" else page.draw_oval)(rect, color=color, width=width)
 
+    ref = page.get_contents()[-1]
+    record = [kind, list(start), list(end), list(color), width]
+    page.parent.xref_set_key(ref, "MiniAcroShape", fitz.get_pdf_str(json.dumps(record)))
+
 
 def replace_simple_span(page, old, new):
     """Replace exactly one complete, unrotated span without altering graphics."""
@@ -1122,12 +1140,13 @@ def replace_simple_span(page, old, new):
         raise ValueError("Поддерживается простая неповёрнутая строка без переносов.")
     spans = [(line, span) for block in page.get_text("dict")["blocks"]
              for line in block.get("lines", []) for span in line["spans"]]
-    hits = [(line, span) for line, span in spans if span["text"] == old]
-    if len(hits) != 1:
-        raise ValueError("Нужна ровно одна строка, совпадающая с исходным текстом целиком.")
+    hits = [(line, span) for line, span in spans if old in span["text"]]
+    if len(hits) != 1 or hits[0][1]["text"].count(old) != 1:
+        raise ValueError("Фрагмент должен встречаться на странице один раз.")
     line, span = hits[0]
+    new = span["text"].replace(old, new, 1)
     rect = fitz.Rect(span["bbox"])
-    if line["dir"] != (1.0, 0.0) or len(line["spans"]) != 1:
+    if line["dir"] != (1.0, 0.0):
         raise ValueError("Сложная строка не поддерживается.")
     if any(other is not span and rect.intersects(fitz.Rect(other["bbox"]))
            for _, other in spans):
@@ -1149,14 +1168,14 @@ def replace_simple_span(page, old, new):
                      fontfile=fontfile, color=tuple(c/255 for c in color))
 
 
-def replace_unique_image(doc, row, ref, data):
+def replace_unique_image(doc, row, ref, data, *, shared=False):
     # MuPDF replaces an xref throughout the document. Refuse shared resources.
     occurrences = 0
     for page in doc:
         occurrences += sum(info["xref"] == ref for info in page.get_image_info(xrefs=True))
-        if occurrences > 1:
+        if occurrences > 1 and not shared:
             raise ValueError("Изображение используется несколько раз в PDF.")
-    if occurrences != 1 or not any(info["xref"] == ref for info in doc[row].get_image_info(xrefs=True)):
+    if not occurrences or not any(info["xref"] == ref for info in doc[row].get_image_info(xrefs=True)):
         raise ValueError("Изображение не найдено.")
     doc[row].replace_image(ref, stream=data)
 
@@ -1170,6 +1189,117 @@ def redact_region(page, start, end):
         raise ValueError("Страница содержит другие неподтверждённые области удаления.")
     page.add_redact_annot(rect, fill=(0, 0, 0), cross_out=False)
     page.apply_redactions(images=2, graphics=2, text=0)
+
+
+def searchable_copy(doc, rows, target, language, progress, *, recognize=None):
+    """Write one page at a time and publish only a complete, verified PDF."""
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        scratch = Path(folder) / "ocr.pdf"
+        with fitz.open() as output:
+            for index, row in enumerate(rows):
+                if not progress(index):
+                    return False
+                page = doc[row]
+                scale = min(300/72, math.sqrt(12_000_000/max(1., page.rect.get_area())))
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                dpi = max(1, round(scale*72))
+                pix.set_dpi(dpi, dpi)
+                data = recognize(pix, language) if recognize else pix.pdfocr_tobytes(language=language)
+                del pix
+                with fitz.open(stream=data, filetype="pdf") as layer:
+                    if len(layer) != 1:
+                        raise ValueError("Ошибка распознавания страницы")
+                    dest = output.new_page(width=page.rect.width, height=page.rect.height)
+                    dest.show_pdf_page(dest.rect, layer, 0, keep_proportion=False)
+            if not progress(len(rows)):
+                return False
+            output.save(scratch, deflate=True)
+        with fitz.open(scratch) as check:
+            if len(check) != len(rows):
+                raise ValueError("Не все страницы записаны")
+        _move_new(scratch, target)
+    return True
+
+
+def difference_preview(first, second):
+    from PIL import Image, ImageChops
+    pages = [page for page in (first, second) if page is not None]
+    width = max(p.rect.width for p in pages)
+    height = max(p.rect.height for p in pages)
+    scale = min(2, 1400/max(1, width, height))
+    size = (math.ceil(width*scale), math.ceil(height*scale))
+
+    def render(page):
+        canvas = Image.new("RGB", size, "white")
+        if page is not None:
+            pm = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB)
+            canvas.paste(Image.frombytes("RGB", (pm.width, pm.height), pm.samples))
+        return canvas
+
+    a, b = render(first), render(second)
+    red, green, blue = ImageChops.difference(a, b).split()
+    mask = ImageChops.lighter(red, ImageChops.lighter(green, blue)).point(lambda x: min(255, x*4))
+    overlay = Image.blend(b, Image.new("RGB", size, "white"), .45)
+    overlay.paste((225, 22, 65), mask=mask)
+    return a, b, overlay
+
+
+def view_changes(parent, left, right, summary):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Сравнение PDF")
+    layout = QVBoxLayout(dialog)
+    row = QHBoxLayout()
+    page = QSpinBox()
+    page.setRange(1, max(len(left), len(right)))
+    mode = QComboBox()
+    mode.addItems(["Различия выделены красным", "Открытый PDF", "Второй PDF"])
+    row.addWidget(QLabel("Страница"))
+    row.addWidget(page)
+    row.addWidget(mode)
+    layout.addLayout(row)
+    scene = QGraphicsScene(dialog)
+    view = QGraphicsView(scene)
+    view.setDragMode(QGraphicsView.ScrollHandDrag)
+    view.setRenderHint(QPainter.SmoothPixmapTransform)
+    layout.addWidget(view, 1)
+    report = QTextEdit()
+    report.setReadOnly(True)
+    report.setMaximumHeight(105)
+    report.setPlainText("\n".join(summary) or "В сводке различий нет.")
+    layout.addWidget(report)
+
+    def update():
+        index = page.value()-1
+        images = difference_preview(*(d[index] if index < len(d) else None for d in (left, right)))
+        image = images[(mode.currentIndex()+2)%3]
+        scene.clear()
+        pix = QImage(image.tobytes(), image.width, image.height, image.width*3, QImage.Format_RGB888).copy()
+        scene.addPixmap(QPixmap.fromImage(pix))
+        scene.setSceneRect(0, 0, image.width, image.height)
+        view.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
+
+    page.valueChanged.connect(update)
+    mode.currentIndexChanged.connect(update)
+    dialog.resize(850, 820)
+    dialog.show()
+    update()
+    dialog.exec()
+
+
+def shape_records(page):
+    for ref in page.get_contents():
+        kind, data = page.parent.xref_get_key(ref, "MiniAcroShape")
+        if kind != "string":
+            continue
+        try:
+            name, a, b, color, width = json.loads(data)
+            if (name in ("rect", "oval", "line", "arrow") and len(a) == len(b) == 2
+                    and len(color) == 3 and all(0 <= x <= 1 for x in color)
+                    and all(math.isfinite(x) and abs(x) < 100000 for x in a+b)
+                    and .25 <= width <= 30):
+                yield ref, name, a, b, color, width
+        except (ValueError, TypeError, OverflowError):
+            LOG.warning("Invalid shape metadata", exc_info=True)
 
 
 def compare_documents(first, second):
@@ -1332,6 +1462,8 @@ class EditorTab(QWidget):
         super().__init__()
         self.doc: fitz.Document | None = None
         self.path: Path | None = None
+        self.flow = False
+        self.neighbors = {}
         self.zoom = 1.5
         self._revision = self._saved = object()
         self.undo_stack: list[tuple[object, bytes]] = []
@@ -1405,6 +1537,7 @@ class EditorTab(QWidget):
             shape_menu.addAction(label, lambda k=kind: self.start_shape(k))
         shape_menu.addSeparator()
         shape_menu.addAction("Цвет и толщина…", self.shape_options)
+        shape_menu.addAction("Изменить фигуру…", self.edit_shape)
         shapes.setMenu(shape_menu)
         bar.addWidget(shapes)
         tools = QPushButton("Инструменты")
@@ -1413,7 +1546,7 @@ class EditorTab(QWidget):
                                ("Заменить строку…", self.replace_text),
                                ("Заменить исходное изображение…", self.replace_original_image),
                                ("OCR: распознать текст…", self.ocr_page),
-                               ("OCR: поисковая копия страницы…", self.ocr_searchable),
+                               ("OCR: поисковая копия PDF…", self.ocr_searchable),
                                ("Сравнить PDF…", self.compare_pdf),
                                ("Направляющие", self.toggle_guides),
                                ("Дублировать выбранный объект", self.duplicate_object),
@@ -1431,6 +1564,9 @@ class EditorTab(QWidget):
                             ("Извлечь страницы",self.extract),("Разделить PDF на файлы",self.split),
                             ("Удалить страницу", self.del_page)):
             menu.addAction(label, slot)
+        flow = menu.addAction("Непрерывная прокрутка")
+        flow.setCheckable(True)
+        flow.toggled.connect(self.toggle_flow)
         pages.setMenu(menu)
         bar.addWidget(pages)
         command(bar,"Объединить",self.merge)
@@ -1506,7 +1642,11 @@ class EditorTab(QWidget):
         self.view.width_spin, self.view.height_spin, self.view.turn = self.iw, self.ih, self.angle
         self.view.free_size = lambda: not self.lock_ratio.isChecked()
         self.view.clicked.connect(self.canvas_click)
-        self.view.zoom_delta.connect(self.zoom_by)
+        from PySide6.QtCore import QVariantAnimation
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(125)
+        self.animation.valueChanged.connect(lambda t: self.view.setTransform(QTransform().scale(t, t)))
+        self.view.zoom_delta.connect(self.animated_zoom)
         self.work = QHBoxLayout()
         self.work.setSpacing(0)
         sidebar = QWidget()
@@ -1534,15 +1674,15 @@ class EditorTab(QWidget):
         command(bottom,"›",lambda: self.step_page(1)).setToolTip("Следующая страница")
         self.info = PageInfo()
         bottom.addWidget(self.info,1)
-        command(bottom,"−",lambda: self.zoom_by(-1))
+        command(bottom,"−",lambda: self.animated_zoom(-1))
         self.zoom_field = QSpinBox()
         self.zoom_field.setRange(30, 600)
         self.zoom_field.setSuffix(" %")
         self.zoom_field.setValue(round(self.zoom * 100))
         self.zoom_field.setKeyboardTracking(False)
-        self.zoom_field.valueChanged.connect(lambda value: self.set_zoom(value / 100))
+        self.zoom_field.valueChanged.connect(lambda value: self.animate_to(value / 100))
         bottom.addWidget(self.zoom_field)
-        command(bottom,"+",lambda: self.zoom_by(1))
+        command(bottom,"+",lambda: self.animated_zoom(1))
         command(bottom,"По ширине",self.fit_width)
         command(bottom,"Чтение…",self.continuous_read)
         self.compact = None
@@ -1602,6 +1742,61 @@ class EditorTab(QWidget):
         row = self.thumbs.currentRow()+delta
         if 0 <= row < self.thumbs.count():
             self.thumbs.setCurrentRow(row)
+
+    def toggle_flow(self, enabled):
+        if not self.commit_image():
+            return
+        self.shape_start = None
+        self.flow = enabled
+        if self.doc:
+            self.show_page(self.thumbs.currentRow())
+            self.view.verticalScrollBar().setValue(0)
+
+    def layout_neighbors(self, row):
+        self.neighbors = {}
+        if not self.flow or not self.doc:
+            return
+        current = self.page_bounds
+        area = current
+        for index in (row-1, row+1):
+            if not 0 <= index < len(self.doc):
+                continue
+            page = self.doc[index]
+            w, h = page.rect.width*self.zoom, page.rect.height*self.zoom
+            scale = min(self.zoom, self.zoom*math.sqrt(2_000_000/max(1., w*h)))
+            pm = qpixmap(page, scale)
+            item = self.scene.addPixmap(pm)
+            item.setTransformationMode(Qt.SmoothTransformation)
+            item.setTransform(QTransform().scale(w/pm.width(), h/pm.height()))
+            item.setPos((current.width()-w)/2, -h-16 if index < row else current.height()+16)
+            item.setZValue(-1)
+            self.neighbors[index] = item.sceneBoundingRect()
+            area = area.united(item.sceneBoundingRect())
+        self.scene.setSceneRect(area)
+
+    def activate_neighbor(self, point):
+        if not self.flow or not self.doc or self.staged or self.shape_start is not None:
+            return False
+        for index, rect in self.neighbors.items():
+            if rect.contains(point):
+                center = self.view.mapToScene(self.view.viewport().rect().center())
+                self.thumbs.setCurrentRow(index)
+                self.view.centerOn(center-rect.topLeft())
+                return True
+        return False
+
+    def animated_zoom(self, direction):
+        self.animate_to(self.zoom*(1.25 if direction > 0 else .8))
+
+    def animate_to(self, value):
+        old = self.zoom*self.view.transform().m11()
+        self.animation.stop()
+        self.view.resetTransform()
+        self.set_zoom(value)
+        if self.doc and not self.staged and self.isVisible():
+            self.animation.setStartValue(old/self.zoom)
+            self.animation.setEndValue(1.)
+            self.animation.start()
 
     def continuous_read(self):
         if not self._need() or not self.commit_image():
@@ -1706,6 +1901,8 @@ class EditorTab(QWidget):
             return
         if not self.staged:
             self.show_page(row)
+            if self.flow:
+                self.view.verticalScrollBar().setValue(0)
 
     def confirm_close(self):
         if self.doc is None or (self._revision is self._saved and not self.pending()):
@@ -1884,6 +2081,8 @@ class EditorTab(QWidget):
         pm = self._page_pixmap(i)
         self.scene.addPixmap(pm).setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
         self.scene.setSceneRect(0, 0, pm.deviceIndependentSize().width(), pm.deviceIndependentSize().height())
+        self.page_bounds = self.scene.sceneRect()
+        self.layout_neighbors(i)
         name = self.path.name if self.path else "новый"
         self.info.setText(f"Стр. {i+1}/{len(self.doc)}  ·  {self.zoom:.0%}  ·  {name}")
 
@@ -2177,7 +2376,7 @@ class EditorTab(QWidget):
         width = min(60, page.rect.width / MM * .6, page.rect.height / MM * .6 * pm.width()/pm.height())
         self.iw.setValue(width)
         self.resize_staged()
-        area = self.view.mapToScene(self.view.viewport().rect()).boundingRect().intersected(self.scene.sceneRect())
+        area = self.view.mapToScene(self.view.viewport().rect()).boundingRect().intersected(self.page_bounds)
         self.staged.setPos(area.center())
         self.view.setDragMode(QGraphicsView.NoDrag)
         self.info.setText("Перетащите объект мышью. Esc — отменить, Delete — удалить.")
@@ -2279,6 +2478,7 @@ class EditorTab(QWidget):
                 return True
             self.scene.clear()
             self.scene.addPixmap(background)
+            self.layout_neighbors(row)
             self.begin_object(data, pm, style)
             self.edit_ref = ref
             self.lock_ratio.setChecked(False)
@@ -2367,7 +2567,7 @@ class EditorTab(QWidget):
             self.shape_width = width
 
     def shape_click(self, pt):
-        if not self.doc or not self.scene.sceneRect().contains(pt):
+        if not self.doc or not self.page_bounds.contains(pt):
             return
         if self.shape_start is None:
             self.shape_start = pt / self.zoom
@@ -2480,13 +2680,23 @@ class EditorTab(QWidget):
                 return
         self.notify("Текст не найден.")
 
-    def replace_text(self):
+    def replace_text(self, point=None):
         if not self._need() or not self.commit_image():
             return
-        old, ok = QInputDialog.getText(self, "Замена", "Точная строка на текущей странице:")
+        page = self.doc[self.thumbs.currentRow()]
+        if isinstance(point, QPointF):
+            pos = fitz.Point(point.x()/self.zoom, point.y()/self.zoom)*page.derotation_matrix
+            choices = [span for block in page.get_text("dict", flags=0)["blocks"]
+                       for line in block.get("lines", []) for span in line["spans"]
+                       if pos in fitz.Rect(span["bbox"])]
+            if len(choices) != 1:
+                return
+            old, ok = choices[0]["text"], True
+        else:
+            old, ok = QInputDialog.getText(self, "Замена", "Фрагмент на текущей странице:")
         if not ok or not old.strip():
             return
-        new, ok = QInputDialog.getText(self, "Замена", "Новый текст:")
+        new, ok = QInputDialog.getText(self, "Замена", "Новый текст:", text=old)
         if not ok or not new.strip():
             return
         row = self.thumbs.currentRow()
@@ -2534,7 +2744,12 @@ class EditorTab(QWidget):
         snapshot = self.doc.tobytes(deflate=True)
         clone = fitz.open(stream=snapshot, filetype="pdf")
         try:
-            replace_unique_image(clone, row, ref, picture_bytes(filename))
+            count = sum(info["xref"] == ref for p in clone for info in p.get_image_info(xrefs=True))
+            if count > 1 and QMessageBox.question(self, "Повторяющееся изображение",
+                    f"Заменить все вхождения в документе ({count})?") != QMessageBox.Yes:
+                clone.close()
+                return
+            replace_unique_image(clone, row, ref, picture_bytes(filename), shared=count > 1)
         except (ValueError, RuntimeError, OSError) as exc:
             clone.close()
             QMessageBox.warning(self, "Изображение", str(exc))
@@ -2566,7 +2781,13 @@ class EditorTab(QWidget):
         if self._protected:
             self.notify("Для защищённых документов сначала сохраните отдельную копию.")
             return
-        if QMessageBox.question(self, "OCR", "Создать отдельный PDF текущей страницы с "
+        scope, ok = QInputDialog.getItem(self, "OCR", "Страницы:",
+                                         ["Весь документ", "Текущая", "Выбранные"], 0, False)
+        if not ok:
+            return
+        rows = {"Весь документ": range(len(self.doc)), "Текущая": [self.thumbs.currentRow()],
+                "Выбранные": self._rows()}[scope]
+        if QMessageBox.question(self, "OCR", f"Создать отдельный PDF ({len(rows)} стр.) с "
                 "поисковым текстовым слоем? Страница станет растровой, оригинал не изменится.") != QMessageBox.Yes:
             return
         lang, ok = QInputDialog.getItem(self, "OCR", "Язык:", ["rus+eng", "eng", "rus"], 0, False)
@@ -2581,17 +2802,25 @@ class EditorTab(QWidget):
         if target.exists() or (self.path and target.resolve() == self.path.resolve()):
             QMessageBox.warning(self, "OCR", "Выберите новое имя; существующий файл не заменяется.")
             return
+        from PySide6.QtWidgets import QProgressDialog
+        bar = QProgressDialog("Распознавание страниц", "Отмена", 0, len(rows), self)
+        bar.setWindowModality(Qt.ApplicationModal)
+        bar.setAutoReset(False)
+        bar.setMinimumDuration(0)
+
+        def progress(index):
+            bar.setValue(index)
+            return not bar.wasCanceled()
+
         try:
-            page = self.doc[self.thumbs.currentRow()]
-            scale = min(300/72, math.sqrt(16_000_000/max(1., page.rect.width*page.rect.height)))
-            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-            pix.set_dpi(round(scale*72), round(scale*72))
-            data = pix.pdfocr_tobytes(language=lang)
-            with target.open("xb") as file:
-                file.write(data)
+            if not searchable_copy(self.doc, rows, target, lang, progress):
+                self.notify("Распознавание отменено")
+                return
         except (RuntimeError, ValueError, OSError) as exc:
             QMessageBox.warning(self, "OCR", "Проверьте Tesseract и языковые данные.\n" + str(exc))
             return
+        finally:
+            bar.close()
         self.notify("Поисковая копия сохранена: " + target.name)
 
     def show_report(self, title, result):
@@ -2617,10 +2846,93 @@ class EditorTab(QWidget):
         try:
             with fitz.open(name) as other:
                 result = compare_documents(self.doc, other)
+                view_changes(self, self.doc, other, result)
         except (ValueError, RuntimeError, OSError) as exc:
             QMessageBox.warning(self, "Сравнение", str(exc))
             return
-        self.show_report("Сравнение PDF", "\n".join(result) or "Различий не обнаружено.")
+
+
+    def edit_shape(self):
+        if not self._need() or not self.commit_image():
+            return
+        row = self.thumbs.currentRow()
+        records = list(shape_records(self.doc[row]))
+        if not records:
+            self.notify("На листе нет фигур с сохранёнными свойствами.")
+            return
+        labels = {"rect": "Прямоугольник", "oval": "Эллипс", "line": "Линия", "arrow": "Стрелка"}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Фигуры на странице")
+        form = QFormLayout(dialog)
+        select = QComboBox()
+        for i, (_, kind, a, b, _, _) in enumerate(records):
+            select.addItem(f"{i+1}. {labels[kind]} ({a[0]/MM:.1f}, {a[1]/MM:.1f} мм)")
+        form.addRow("Фигура", select)
+        fields = []
+        for label in ("Начало X", "Начало Y", "Конец X", "Конец Y", "Толщина"):
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)
+            spin.setRange(*((.25, 30) if label == "Толщина" else (-40000, 40000)))
+            spin.setSuffix(" пт" if label == "Толщина" else " мм")
+            fields.append(spin)
+            form.addRow(label, spin)
+        color = QPushButton()
+        form.addRow("Цвет", color)
+
+        def refresh():
+            _, _, a, b, rgb, width = records[select.currentIndex()]
+            for spin, value in zip(fields, [v/MM for v in a+b]+[width]):
+                spin.setValue(value)
+            color.setText(QColor.fromRgbF(*rgb).name())
+
+        def choose():
+            chosen = QColorDialog.getColor(QColor(color.text()), dialog)
+            if chosen.isValid():
+                color.setText(chosen.name())
+
+        color.clicked.connect(choose)
+        select.currentIndexChanged.connect(refresh)
+        refresh()
+        delete = QCheckBox("Удалить выбранную фигуру")
+        form.addRow(delete)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if not dialog.exec():
+            return
+        ref, kind, *_ = records[select.currentIndex()]
+        coords = [s.value()*MM for s in fields[:4]]
+        snapshot = self.doc.tobytes(deflate=True)
+        clone = fitz.open(stream=snapshot, filetype="pdf")
+        try:
+            page = clone[row]
+            detach(page, ref)
+            if not delete.isChecked():
+                draw_pdf_shape(page, kind, fitz.Point(*coords[:2]), fitz.Point(*coords[2:]),
+                               QColor(color.text()).getRgbF()[:3], fields[-1].value())
+        except (RuntimeError, ValueError) as exc:
+            clone.close()
+            QMessageBox.warning(self, "Фигуры", str(exc))
+            return
+        self.doc.close()
+        self.doc = clone
+        self._full_save = True
+        self.push_undo(snapshot)
+        self.show_page(row)
+
+    def recovery_data(self):
+        data = self.doc.tobytes(deflate=True)
+        if not self.pending():
+            return data
+        with fitz.open(stream=data, filetype="pdf") as clone:
+            page = clone[self.staged_row]
+            if self.edit_ref:
+                detach(page, self.edit_ref)
+            x, y, w, h, angle, style = self.state()
+            put_picture(page, self.image_data, x, y, w*MM, h*MM, angle, bool(style))
+            remember_layer(page, x, y, w*MM, h*MM, angle, style, self.image_data)
+            return clone.tobytes(deflate=True)
 
     def recovery_dir(self):
         return Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)) / "recovery"
@@ -2630,7 +2942,7 @@ class EditorTab(QWidget):
         if (not self.doc or not self.path or self._protected or not self.isEnabled()
                 or not self.isVisible()):
             return
-        if self._revision is self._saved:
+        if self._revision is self._saved and not self.pending():
             self.clear_recovery()
             return
         try:
@@ -2641,7 +2953,7 @@ class EditorTab(QWidget):
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
                 temp = Path(handle.name)
                 try:
-                    handle.write(self.doc.tobytes(deflate=True))
+                    handle.write(self.recovery_data())
                 except BaseException:
                     handle.close()
                     temp.unlink(missing_ok=True)
@@ -2681,7 +2993,7 @@ class EditorTab(QWidget):
         if self.shape_mode:
             self.shape_click(pt)
             return
-        if self.text_mode and self.doc and self.scene.sceneRect().contains(pt):
+        if self.text_mode and self.doc and self.page_bounds.contains(pt):
             self.tbtn.setChecked(False)
             self.edit_text(pt)
 
@@ -2755,6 +3067,7 @@ class EditorTab(QWidget):
                     detach(clone[self.staged_row], self.edit_ref)
                     self.scene.clear()
                     self.scene.addPixmap(self._render_page(clone[self.staged_row], zoom))
+                    self.layout_neighbors(self.staged_row)
             self.staged = item
             self.scene.addItem(item)
             item.setPos(center * zoom)
@@ -2891,7 +3204,7 @@ class RenameTab(QWidget):
         self._plan_error = ""
         root = QVBoxLayout(self)
         bar = QHBoxLayout()
-        for t, s in (("➕ Файлы", self.add_files), ("📁 Папку", self.add_folder),
+        for t, s in (("Добавить файлы…", self.add_files), ("Добавить папку…", self.add_folder),
                      ("Убрать выбранные", self.remove_sel), ("Очистить", self.clear),
                      ("📋 Экспорт списка", self.export_list)):
             b = QPushButton(t)
@@ -2944,7 +3257,7 @@ class RenameTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         listing.addWidget(self.table,1)
         b2 = QHBoxLayout()
-        for t, s in (("🔄 Превью", self.preview), ("✔ Переименовать", self.apply),
+        for t, s in (("Предпросмотр", self.preview), ("Переименовать", self.apply),
                      ("↩ Откатить по логу", self.undo)):
             b = QPushButton(t)
             b.clicked.connect(s)
@@ -3254,15 +3567,15 @@ class ConvertTab(QWidget):
         top.addRow("Папка результата:", oh)
         root.addLayout(top)
         bar = QHBoxLayout()
-        for t, s in (("➕ Файлы", self.add_files), ("📁 Папку", self.add_folder),
+        for t, s in (("Добавить файлы…", self.add_files), ("Добавить папку…", self.add_folder),
                      ("Очистить", self.clear), ("📋 Экспорт списка", self.export_list)):
             b = QPushButton(t)
             b.clicked.connect(s)
             bar.addWidget(b)
-        self.run = QPushButton("▶ ЗАПУСТИТЬ")
+        self.run = QPushButton("Запустить")
         self.run.clicked.connect(self.start)
         bar.addWidget(self.run)
-        self.stop_btn = QPushButton("⏹ Стоп")
+        self.stop_btn = QPushButton("Остановить")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_worker)
         bar.addWidget(self.stop_btn)
@@ -3650,7 +3963,7 @@ class StampTab(QWidget):
         self._start_time: float | None = None
         root = QVBoxLayout(self)
         top = QHBoxLayout()
-        for t, s in (("➕ Файлы", self.add_files), ("📁 Папку", self.add_folder),
+        for t, s in (("Добавить файлы…", self.add_files), ("Добавить папку…", self.add_folder),
                      ("Очистить", self.clear), ("📋 Экспорт списка", self.export_list)):
             b = QPushButton(t)
             b.clicked.connect(s)
@@ -3667,7 +3980,7 @@ class StampTab(QWidget):
         self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.preset_combo.currentTextChanged.connect(self.on_preset_selected)
         pr.addWidget(self.preset_combo)
-        b = QPushButton("💾 Сохранить как…")
+        b = QPushButton("Сохранить шаблон…")
         b.clicked.connect(self.save_preset)
         pr.addWidget(b)
         b = QPushButton("🗑")
@@ -3793,7 +4106,7 @@ class StampTab(QWidget):
         self.apply_btn = QPushButton("Вставить во все PDF")
         self.apply_btn.clicked.connect(self.apply_all)
         bot.addWidget(self.apply_btn)
-        self.stop_btn = QPushButton("⏹ Стоп")
+        self.stop_btn = QPushButton("Остановить")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_worker)
         bot.addWidget(self.stop_btn)
@@ -4405,15 +4718,15 @@ class BatchTab(QWidget):
         self.mode.currentIndexChanged.connect(
             lambda _: self.opts.setCurrentIndex(self.mode.currentIndex()))
         top.addWidget(self.mode)
-        for t, s in (("➕ Файлы", self.add_files), ("📁 Папку", self.add_folder),
+        for t, s in (("Добавить файлы…", self.add_files), ("Добавить папку…", self.add_folder),
                      ("Очистить", self.clear), ("📋 Экспорт списка", self.export_list)):
             b = QPushButton(t)
             b.clicked.connect(s)
             top.addWidget(b)
-        self.run = QPushButton("▶ ЗАПУСТИТЬ")
+        self.run = QPushButton("Запустить")
         self.run.clicked.connect(self.start)
         top.addWidget(self.run)
-        self.stop_btn = QPushButton("⏹ Стоп")
+        self.stop_btn = QPushButton("Остановить")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_worker)
         top.addWidget(self.stop_btn)
@@ -5011,7 +5324,7 @@ class Main(QMainWindow):
             "Удалить объект": "Удалить выделенную надпись или картинку • Delete",
             "Выбрать картинку…": "Выбрать одно изображение для всех PDF из списка",
             "Вставить во все PDF": "Записать PDF с картинкой в выбранную папку результата",
-            "💾 Сохранить как…": "Сохранить настройки расположения картинки под новым именем",
+            "Сохранить шаблон…": "Сохранить настройки расположения картинки под новым именем",
             "💾 Сохранить": "Сохранить изменения PDF • Ctrl+S",
             "Сохранить как…": "Сохранить PDF под другим именем или в другой папке",
             "📂 Открыть": "Выбрать PDF для редактирования • Ctrl+O",
@@ -5022,16 +5335,16 @@ class Main(QMainWindow):
             "Извлечь страницы": "Сохранить выбранные страницы в отдельный PDF",
 
             "🅰 Текст (клик по странице)": "Нажмите кнопку, затем выберите место надписи на странице",
-            "➕ Файлы": "Добавить один или несколько файлов в список",
-            "📁 Папку": "Добавить подходящие файлы из папки и её подпапок",
+            "Добавить файлы…": "Добавить один или несколько файлов в список",
+            "Добавить папку…": "Добавить подходящие файлы из папки и её подпапок",
             "Очистить": "Очистить список. Файлы на диске останутся",
             "Обзор…": "Выбрать папку для результата",
-            "▶ ЗАПУСТИТЬ": "Запустить выбранную операцию для всего списка • F5",
-            "⏹ Стоп": "Остановить обработку после текущего файла или группы",
+            "Запустить": "Запустить выбранную операцию для всего списка • F5",
+            "Остановить": "Остановить обработку после текущего файла или группы",
         }
         for button in self.findChildren(QPushButton):
             button.setToolTip(tips.get(button.text(), button.toolTip() or button.text().strip("…")))
-            if button.text() in ("✔ Переименовать","▶ ЗАПУСТИТЬ","Вставить во все PDF"):
+            if button.text() in ("Переименовать","Запустить","Вставить во все PDF"):
                 button.setObjectName("primary")
         for spin, hint in zip((self.stamp.sx, self.stamp.sy, self.stamp.sw, self.stamp.sh),
                               ("Центр по горизонтали", "Центр по вертикали", "Ширина", "Высота")):
@@ -5064,8 +5377,8 @@ class Main(QMainWindow):
             "Редактор PDF\nОткройте PDF или перетащите файл. Колесо мыши листает страницы "
             "при достижении края. Ctrl+колесо, кнопки и поле процентов меняют масштаб.\n\n"
             "Текст и изображения: выберите инструмент, нажмите на страницу. "
-            "После выделения доступны размеры, поворот и свойства. Фигуры: две точки на листе.\n\n"
-            "Инструменты: поиск текста, замена отдельной строки, OCR текущей страницы, сравнение "
+            "После выделения доступны размеры, поворот и свойства. Фигуры: две точки на листе. Для изменения размера и цвета откройте «Фигуры → Изменить фигуру».\nДвойной щелчок по строке открывает её для замены. В меню «Страницы» можно включить непрерывную прокрутку.\n\n"
+            "Инструменты: поиск текста, замена фрагмента строки, OCR всего PDF или выбранных страниц, сравнение "
             "документов, направляющие и восстановление копии. Замена текста ограничена простыми строками; "
             "OCR требует Tesseract и языковые данные.\n\n"
             "Страницы: извлечение сохраняет один файл, разделение — несколько файлов. "

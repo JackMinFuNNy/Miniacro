@@ -48,7 +48,7 @@ jobs:
       - name: Targeted Ruff checks
         run: python -m ruff check Miniacro.py --select S110,S112,E9,F63,F7,F82,BLE001
       - name: Bandit production security gate
-        run: python -m bandit -q -ll Miniacro.py
+        run: python -m bandit -q Miniacro.py
   semgrep:
     runs-on: ubuntu-latest
     timeout-minutes: 10

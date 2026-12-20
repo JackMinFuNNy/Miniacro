@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MiniAcro — PDF-комбайн.
-VERSION: 2026.12.19-pro.2
+VERSION: 2.0.0-preview
 Вкладки: редактор PDF, пакетные операции, конвертация.
 Зависимости:
     pip install PySide6 PyMuPDF
@@ -20,7 +20,7 @@ import os
 import platform
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 # explicit LibreOffice integration, no shell
 import sys
 import tempfile
 import time
@@ -1121,6 +1121,17 @@ def replace_simple_span(page, old, new):
                      fontfile=fontfile, color=tuple(c/255 for c in color))
 
 
+def redact_region(page, start, end):
+    rect = fitz.Rect(start, end)
+    rect.normalize()
+    if rect.is_empty or not (rect & (page.rect * page.derotation_matrix)):
+        raise ValueError("Пустая область.")
+    if any(page.annots(types=[fitz.PDF_ANNOT_REDACT])):
+        raise ValueError("Страница содержит другие неподтверждённые области удаления.")
+    page.add_redact_annot(rect, fill=(0, 0, 0), cross_out=False)
+    page.apply_redactions(images=2, graphics=2, text=0)
+
+
 def compare_documents(first, second):
     """Compare text and low-resolution page pixels; bound per-page allocation."""
     if first.needs_pass or second.needs_pass:
@@ -1232,6 +1243,8 @@ class EditorTab(QWidget):
                                ("OCR: поисковая копия страницы…", self.ocr_searchable),
                                ("Сравнить PDF…", self.compare_pdf),
                                ("Направляющие", self.toggle_guides),
+                               ("Дублировать выбранный объект", self.duplicate_object),
+                               ("Удалить содержимое области…", lambda: self.start_shape("redact")),
                                ("Восстановить копию…", self.recover_copy)):
             tools_menu.addAction(label, handler)
         tools.setMenu(tools_menu)
@@ -1369,6 +1382,7 @@ class EditorTab(QWidget):
 
         QShortcut(QKeySequence("Esc"), self, self.cancel_tool)
         QShortcut(QKeySequence.Find, self, self.find_text)
+        QShortcut(QKeySequence("Ctrl+D"), self, self.duplicate_object)
         self.recovery_timer = QTimer(self)
         self.recovery_timer.setInterval(60000)
         self.recovery_timer.timeout.connect(self.write_recovery)
@@ -2132,13 +2146,32 @@ class EditorTab(QWidget):
         self.cancel_object()
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
 
+    def duplicate_object(self):
+        if not self.staged or not self.doc:
+            self.notify("Выберите надпись или изображение MiniAcro.")
+            return
+        data, pixmap, style = self.image_data, self.staged_orig, self.style
+        center = self.staged.pos()
+        width, height, angle = self.iw.value(), self.ih.value(), self.angle.value()
+        locked = self.lock_ratio.isChecked()
+        if not self.commit_image():
+            return
+        self.begin_object(data, pixmap, style)
+        self.lock_ratio.setChecked(False)
+        self.iw.setValue(width)
+        self.ih.setValue(height)
+        self.angle.setValue(angle)
+        self.lock_ratio.setChecked(locked)
+        self.staged.setPos(center + QPointF(12, 12)*self.zoom)
+        self.status()
+
     def start_shape(self, kind):
         if not self._need() or not self.commit_image():
             return
         self.tbtn.setChecked(False)
         self.shape_mode, self.shape_start = kind, None
         self.view.setDragMode(QGraphicsView.NoDrag)
-        self.notify("Фигура: укажите первую точку, затем вторую. Esc — отмена.")
+        self.notify("Область: укажите первую точку, затем вторую. Esc — отмена.")
 
     def shape_options(self):
         color = QColorDialog.getColor(self.shape_color, self)
@@ -2154,7 +2187,7 @@ class EditorTab(QWidget):
             return
         if self.shape_start is None:
             self.shape_start = pt / self.zoom
-            self.notify("Фигура: укажите вторую точку.")
+            self.notify("Область: укажите вторую точку.")
             return
         a, b = self.shape_start, pt / self.zoom
         kind = self.shape_mode
@@ -2167,6 +2200,28 @@ class EditorTab(QWidget):
         end = fitz.Point(b.x(), b.y()) * page.derotation_matrix
         color = self.shape_color.getRgbF()[:3]
         snapshot = self.doc.tobytes(deflate=True)
+        if kind == "redact":
+            if self._protected:
+                self.notify("Сначала сохраните отдельную незащищённую копию.")
+                return
+            if QMessageBox.question(self, "Удалить содержимое области",
+                    "Текст, изображения и пересекающиеся рисунки будут удалены из области. "
+                    "Это не удаляет метаданные или другие копии информации в документе. "
+                    "Продолжить?") != QMessageBox.Yes:
+                return
+            clone = fitz.open(stream=snapshot, filetype="pdf")
+            try:
+                redact_region(clone[row], start, end)
+            except (ValueError, RuntimeError) as exc:
+                clone.close()
+                QMessageBox.warning(self, "Удаление области", str(exc))
+                return
+            self.doc.close()
+            self.doc = clone
+            self._full_save = True
+            self.push_undo(snapshot)
+            self.show_page(row)
+            return
         try:
             draw_pdf_shape(page, kind, start, end, color, self.shape_width)
         except (ValueError, RuntimeError) as exc:
@@ -2535,7 +2590,7 @@ class EditorTab(QWidget):
 
     def _write_pdf(self, target: Path):
         try:
-            data = self.doc.tobytes(garbage=3, deflate=True)
+            data = self.doc.tobytes(garbage=4, deflate=True)
         except Exception as e:
             LOG.warning("Operation failed", exc_info=True)
             with FileDialogGuard():
@@ -3238,6 +3293,7 @@ class ConvertTab(QWidget):
             if not exe:
                 raise RuntimeError(
                     "LibreOffice не найден. Установи его или выбери движок word.")
+            exe = str(Path(exe).resolve(strict=True))
 
             def target_of(p: Path) -> Path:
                 return out / (sanitize(p.stem) + ".pdf")
@@ -3252,7 +3308,7 @@ class ConvertTab(QWidget):
                            "--headless", "--norestore", "--convert-to", "pdf",
                            "--outdir", str(dest), *(str(p.resolve()) for p in batch)]
                     try:
-                        result = subprocess.run(cmd, check=False, capture_output=True, timeout=timeout,
+                        result = subprocess.run(cmd, shell=False, check=False, capture_output=True, timeout=timeout,  # nosec B603 # argument list, absolute file paths, no shell
                                                 env=office_environment())
                     except subprocess.TimeoutExpired:
                         return None
@@ -3341,7 +3397,7 @@ class ConvertTab(QWidget):
             return
         if ok:
             if isinstance(self.window(), Main):
-                self.window().statusBar().showMessage("Конвертация завершена: " + msg, 15000)
+                self.window().statusBar().showMessage("Конвертация: " + msg, 15000)
         else:
             QMessageBox.critical(self, "Конвертация", msg)
 
@@ -4653,9 +4709,9 @@ class BatchTab(QWidget):
         self.run.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.log.append(msg)
-        self.eta_label.setText(("Готово: " + msg) if ok else "Ошибка")
+        self.eta_label.setText(msg if ok else "Ошибка")
         if ok and isinstance(self.window(), Main):
-            self.window().statusBar().showMessage("Готово: " + msg, 15000)
+            self.window().statusBar().showMessage("Пакетная операция: " + msg, 15000)
 
 
 class WorkspaceTabs(QTabWidget):
@@ -5055,22 +5111,32 @@ def selftest() -> int:
     print("=== MiniAcro selftest ===")
 
     def t_sanitize():
-        assert sanitize('a:b*c?d"e<f>g|h') == "a_b_c_d_e_f_g_h"
-        assert sanitize("CON") == "_CON"
-        assert sanitize("   ") == "unnamed"
-        assert len(sanitize("x" * 500)) == 120
+        if not (sanitize('a:b*c?d"e<f>g|h') == 'a_b_c_d_e_f_g_h'):
+            raise AssertionError('sanitize(\'a:b*c?d"e<f>g|h\') == \'a_b_c_d_e_f_g_h\'')
+        if not (sanitize('CON') == '_CON'):
+            raise AssertionError("sanitize('CON') == '_CON'")
+        if not (sanitize('   ') == 'unnamed'):
+            raise AssertionError("sanitize('   ') == 'unnamed'")
+        if not (len(sanitize('x' * 500)) == 120):
+            raise AssertionError("len(sanitize('x' * 500)) == 120")
 
     def t_translit():
-        assert translit("Привет") == "Privet"
-        assert translit("Щука") == "Shchuka"
+        if not (translit('Привет') == 'Privet'):
+            raise AssertionError("translit('Привет') == 'Privet'")
+        if not (translit('Щука') == 'Shchuka'):
+            raise AssertionError("translit('Щука') == 'Shchuka'")
 
     def t_fmt_size():
-        assert fmt_size(512) == "512 B"
-        assert fmt_size(1024) == "1.0 KB"
+        if not (fmt_size(512) == '512 B'):
+            raise AssertionError("fmt_size(512) == '512 B'")
+        if not (fmt_size(1024) == '1.0 KB'):
+            raise AssertionError("fmt_size(1024) == '1.0 KB'")
 
     def t_ranges_ok():
-        assert parse_ranges("1-3,4", 10) == [[0, 1, 2], [3]]
-        assert parse_ranges("3-1", 10) == [[0, 1, 2]]
+        if not (parse_ranges('1-3,4', 10) == [[0, 1, 2], [3]]):
+            raise AssertionError("parse_ranges('1-3,4', 10) == [[0, 1, 2], [3]]")
+        if not (parse_ranges('3-1', 10) == [[0, 1, 2]]):
+            raise AssertionError("parse_ranges('3-1', 10) == [[0, 1, 2]]")
 
     def t_ranges_bad():
         for bad in ("abc", "0", "1-99", ""):
@@ -5084,16 +5150,20 @@ def selftest() -> int:
         d = fitz.open()
         pg = d.new_page()
         r = insert_text_best(pg, fitz.Point(50, 50), "Привет", 12, (0, 0, 0), None)
-        assert r is False, "должно вернуть False"
-        assert "Привет" not in pg.get_text(), "текст не должен попасть в PDF"
+        if not (r is False):
+            raise AssertionError('должно вернуть False')
+        if not ('Привет' not in pg.get_text()):
+            raise AssertionError('текст не должен попасть в PDF')
         d.close()
 
     def t_insert_ascii():
         d = fitz.open()
         pg = d.new_page()
         r = insert_text_best(pg, fitz.Point(50, 50), "Hello", 12, (0, 0, 0), None)
-        assert r is True
-        assert "Hello" in pg.get_text()
+        if not (r is True):
+            raise AssertionError('r is True')
+        if not ('Hello' in pg.get_text()):
+            raise AssertionError("'Hello' in pg.get_text()")
         d.close()
 
     def t_plan_collisions():
@@ -5102,7 +5172,8 @@ def selftest() -> int:
             b = Path(td) / "b.pdf"; b.write_bytes(b"%PDF-1.4\n")
             plan = build_plan([a, b], "same", "", "", "", "", "как есть", False, 1)
             dsts = [d for _, d in plan]
-            assert len(dsts) == 2 and len(set(dsts)) == 2, "коллизии не разведены"
+            if not (len(dsts) == 2 and len(set(dsts)) == 2):
+                raise AssertionError('коллизии не разведены')
 
     def t_plan_missing():
         with tempfile.TemporaryDirectory() as td:
@@ -5110,7 +5181,8 @@ def selftest() -> int:
             try:
                 build_plan([ghost], "{name}", "", "", "", "", "как есть", False, 1)
             except ValueError as e:
-                assert "недоступен" in str(e)
+                if not ('недоступен' in str(e)):
+                    raise AssertionError("'недоступен' in str(e)")
                 return
             raise AssertionError("ожидалась ошибка о недоступном файле")
 
@@ -5120,10 +5192,13 @@ def selftest() -> int:
             dst = Path(td) / "new.pdf"
             log = Path(td) / "log.csv"
             apply_plan([(src, dst)], log)
-            assert dst.exists() and not src.exists()
+            if not (dst.exists() and (not src.exists())):
+                raise AssertionError('dst.exists() and (not src.exists())')
             n, skip = undo_log(log)
-            assert (n, skip) == (1, 0), f"откат вернул {(n, skip)}"
-            assert src.exists() and not dst.exists()
+            if not ((n, skip) == (1, 0)):
+                raise AssertionError(f'откат вернул {(n, skip)}')
+            if not (src.exists() and (not dst.exists())):
+                raise AssertionError('src.exists() and (not dst.exists())')
 
     def t_iter_files():
         with tempfile.TemporaryDirectory() as td:
@@ -5131,15 +5206,18 @@ def selftest() -> int:
             (Path(td) / "~$tmp.pdf").write_bytes(b"x")
             (Path(td) / "y.txt").write_bytes(b"x")
             got = iter_files(Path(td), PDF_EXT)
-            assert [p.name for p in got] == ["x.pdf"]
+            if not ([p.name for p in got] == ['x.pdf']):
+                raise AssertionError("[p.name for p in got] == ['x.pdf']")
 
     def t_worker_signals():
         for sig in ("progress", "log", "finished_ok", "result_count"):
-            assert hasattr(Worker, sig), f"нет сигнала {sig}"
+            if not (hasattr(Worker, sig)):
+                raise AssertionError(f'нет сигнала {sig}')
 
     def t_text_width():
         w = text_width("Hello", 12, None)
-        assert w > 0
+        if not (w > 0):
+            raise AssertionError('w > 0')
 
     def t_del_page_last():
         global QMessageBox
@@ -5155,9 +5233,10 @@ def selftest() -> int:
             tab.del_page()
         finally:
             QMessageBox = real
-        assert len(tab.doc) == 1, "последняя страница не должна удаляться"
-        assert any("Нельзя удалить все" in m for m in stub.warned), \
-            f"нет нужного предупреждения: {stub.warned}"
+        if not (len(tab.doc) == 1):
+            raise AssertionError('последняя страница не должна удаляться')
+        if not (any('Нельзя удалить все' in m for m in stub.warned)):
+            raise AssertionError(f'нет нужного предупреждения: {stub.warned}')
         tab.doc.close()
         tab.doc = None
         tab.close()
@@ -5176,9 +5255,11 @@ def selftest() -> int:
                     tab.filter_edit.setText("нет совпадений")
                     tab.add_folder()
                     tab.add_folder()
-                    assert tab.list.count() == count and not tab.list.item(0).isHidden()
+                    if not (tab.list.count() == count and (not tab.list.item(0).isHidden())):
+                        raise AssertionError('tab.list.count() == count and (not tab.list.item(0).isHidden())')
                 tab.clear()
-                assert {p.name for p in tab.files} == {"А.PDF", "Б.DoCx", "В.doc"}
+                if not ({p.name for p in tab.files} == {'А.PDF', 'Б.DoCx', 'В.doc'}):
+                    raise AssertionError("{p.name for p in tab.files} == {'А.PDF', 'Б.DoCx', 'В.doc'}")
         tab.close()
 
     def t_batch_collisions():
@@ -5199,9 +5280,10 @@ def selftest() -> int:
                 tab.start()
             finally:
                 QMessageBox = real
-            assert any("затрут" in m for m in stub.warned), \
-                f"нет предупреждения о коллизии: {stub.warned}"
-            assert tab.worker is None, "задача не должна стартовать при коллизии"
+            if not (any('затрут' in m for m in stub.warned)):
+                raise AssertionError(f'нет предупреждения о коллизии: {stub.warned}')
+            if not (tab.worker is None):
+                raise AssertionError('задача не должна стартовать при коллизии')
         tab.close()
 
     def t_worker_interrupt():
@@ -5213,16 +5295,18 @@ def selftest() -> int:
         w = Worker(job)
         w.finished_ok.connect(lambda ok, msg: got.append((ok, msg)))
         w.start()
-        assert w.wait(5000), "воркер не завершился"
+        if not (w.wait(5000)):
+            raise AssertionError('воркер не завершился')
         for _ in range(50):
             app.processEvents()
             if got:
                 break
             time.sleep(0.01)
-        assert got, "finished_ok не пришёл"
+        if not (got):
+            raise AssertionError('finished_ok не пришёл')
         ok, msg = got[0]
-        assert ok is True and msg == "Прервано", \
-            f"ожидалось (True, 'Прервано'), got {(ok, msg)}"
+        if not (ok is True and msg == 'Прервано'):
+            raise AssertionError(f"ожидалось (True, 'Прервано'), got {(ok, msg)}")
 
     def t_rename_swap():
         with tempfile.TemporaryDirectory() as td:
@@ -5230,9 +5314,12 @@ def selftest() -> int:
             a.write_bytes(b"A")
             b.write_bytes(b"B")
             apply_plan([(a, b), (b, a)], log)
-            assert (a.read_bytes(), b.read_bytes()) == (b"B", b"A")
-            assert undo_log(log) == (2, 0)
-            assert (a.read_bytes(), b.read_bytes()) == (b"A", b"B")
+            if not ((a.read_bytes(), b.read_bytes()) == (b'B', b'A')):
+                raise AssertionError("(a.read_bytes(), b.read_bytes()) == (b'B', b'A')")
+            if not (undo_log(log) == (2, 0)):
+                raise AssertionError('undo_log(log) == (2, 0)')
+            if not ((a.read_bytes(), b.read_bytes()) == (b'A', b'B')):
+                raise AssertionError("(a.read_bytes(), b.read_bytes()) == (b'A', b'B')")
 
     def t_rename_failure():
         from unittest.mock import patch
@@ -5257,8 +5344,10 @@ def selftest() -> int:
                     pass
                 else:
                     raise AssertionError("Ожидался сбой переименования")
-            assert (a.read_bytes(), b.read_bytes()) == (b"A", b"B")
-            assert set(Path(td).iterdir()) == {a, b}
+            if not ((a.read_bytes(), b.read_bytes()) == (b'A', b'B')):
+                raise AssertionError("(a.read_bytes(), b.read_bytes()) == (b'A', b'B')")
+            if not (set(Path(td).iterdir()) == {a, b}):
+                raise AssertionError('set(Path(td).iterdir()) == {a, b}')
 
     def t_layers():
         from unittest.mock import patch
@@ -5278,20 +5367,26 @@ def selftest() -> int:
                 data, pm = tab.text_preview(style)
                 tab.begin_object(data, pm, style)
                 tab.staged.setPos(QPointF(200,200))
-                assert tab.commit_image(), "Вставка"
+                if not (tab.commit_image()):
+                    raise AssertionError('Вставка')
                 tab.do_undo()
-                assert not list(object_records(tab.doc[0]))
+                if list(object_records(tab.doc[0])):
+                    raise AssertionError('not list(object_records(tab.doc[0]))')
                 tab.do_redo()
                 tab.save()
                 tab.open_pdf(str(path))
                 tab.select_object(QPointF(200,200))
-                assert tab.style == style and not tab.pending()
+                if not (tab.style == style and (not tab.pending())):
+                    raise AssertionError('tab.style == style and (not tab.pending())')
                 tab.angle.setValue(25)
-                assert tab.pending() and tab.commit_image()
+                if not (tab.pending() and tab.commit_image()):
+                    raise AssertionError('tab.pending() and tab.commit_image()')
                 tab.save()
                 with fitz.open(str(path)) as saved:
-                    assert len(list(object_records(saved[0]))) == 1
-                    assert "KEEP" in saved[0].get_text()
+                    if not (len(list(object_records(saved[0]))) == 1):
+                        raise AssertionError('len(list(object_records(saved[0]))) == 1')
+                    if not ('KEEP' in saved[0].get_text()):
+                        raise AssertionError("'KEEP' in saved[0].get_text()")
             finally:
                 if tab.doc is not None:
                     tab.doc.close()
@@ -5311,7 +5406,8 @@ def selftest() -> int:
             logo = folder / "image.png"
             pm = QPixmap(100,50)
             pm.fill(QColor("red"))
-            assert pm.save(str(logo))
+            if not (pm.save(str(logo))):
+                raise AssertionError('pm.save(str(logo))')
             tab = EditorTab()
             tab.resize(1100,800)
             tab.show()
@@ -5332,24 +5428,31 @@ def selftest() -> int:
                     QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=view.mapFromScene(end))
                 corners = view.handles()
                 drag(corners[2], corners[2]+QPointF(40,20))
-                assert (view.handles()[0]-corners[0]).manhattanLength()<.2
-                assert tab.iw.value()>60
+                if not ((view.handles()[0] - corners[0]).manhattanLength() < 0.2):
+                    raise AssertionError('(view.handles()[0] - corners[0]).manhattanLength() < 0.2')
+                if not (tab.iw.value() > 60):
+                    raise AssertionError('tab.iw.value() > 60')
                 center = tab.staged.pos()
                 drag(view.handles()[4],center+QPointF(90,0))
-                assert abs(tab.angle.value()-90)<1
+                if not (abs(tab.angle.value() - 90) < 1):
+                    raise AssertionError('abs(tab.angle.value() - 90) < 1')
                 with patch.object(QMessageBox, "exec", answer):
                     tab.open_pdf(paths[1])
                     tab.rotate(90)
                     tab.open_pdf(paths[0])
                     tab.select_object(center)
-                    assert tab.staged and not tab.pending()
+                    if not (tab.staged and (not tab.pending())):
+                        raise AssertionError('tab.staged and (not tab.pending())')
                     tab.angle.setValue(30)
                     tab.open_pdf(paths[1])
                     tab.open_pdf(paths[0])
-                assert len(answers)==3 and tab.path==paths[0]
-                assert len(list(object_records(tab.doc[0])))==1
+                if not (len(answers) == 3 and tab.path == paths[0]):
+                    raise AssertionError('len(answers) == 3 and tab.path == paths[0]')
+                if not (len(list(object_records(tab.doc[0]))) == 1):
+                    raise AssertionError('len(list(object_records(tab.doc[0]))) == 1')
                 tab.select_object(center)
-                assert tab.angle.value()==30
+                if not (tab.angle.value() == 30):
+                    raise AssertionError('tab.angle.value() == 30')
             finally:
                 if tab.doc is not None:
                     tab.doc.close()
@@ -5373,23 +5476,30 @@ def selftest() -> int:
                 ed.rotate(90)
                 with patch.object(ed, "confirm_close", return_value=False):
                     ed.documents.setCurrentRow(0)
-                assert ed.path==paths[1] and ed.documents.currentRow()==1
+                if not (ed.path == paths[1] and ed.documents.currentRow() == 1):
+                    raise AssertionError('ed.path == paths[1] and ed.documents.currentRow() == 1')
                 with patch.object(QMessageBox,"information"):
                     ed.save()
                 ed.documents.setCurrentRow(0)
-                assert ed.thumbs.currentRow()==1 and ed.path==paths[0]
+                if not (ed.thumbs.currentRow() == 1 and ed.path == paths[0]):
+                    raise AssertionError('ed.thumbs.currentRow() == 1 and ed.path == paths[0]')
                 ed.close_document(0)
-                assert ed.path==paths[1] and ed.doc[0].rotation==90
+                if not (ed.path == paths[1] and ed.doc[0].rotation == 90):
+                    raise AssertionError('ed.path == paths[1] and ed.doc[0].rotation == 90')
                 ed.close_document(0)
-                assert ed.doc is None and not ed.documents.count()
+                if not (ed.doc is None and (not ed.documents.count())):
+                    raise AssertionError('ed.doc is None and (not ed.documents.count())')
                 win.batch.add_paths(paths)
                 win.operation.setCurrentIndex(10)
-                assert win.rename.files==paths
+                if not (win.rename.files == paths):
+                    raise AssertionError('win.rename.files == paths')
                 win.operation.setCurrentIndex(3)
-                assert win.stamp.files==paths
+                if not (win.stamp.files == paths):
+                    raise AssertionError('win.stamp.files == paths')
                 win.stamp.clear()
                 win.operation.setCurrentIndex(6)
-                assert not win.batch.files
+                if win.batch.files:
+                    raise AssertionError('not win.batch.files')
             finally:
                 for panel in (ed,win.stamp):
                     if panel.doc:
@@ -5407,8 +5517,10 @@ def selftest() -> int:
                     raise OSError("Сбой записи")
             except OSError:
                 pass
-            assert target.read_bytes() == b"old"
-            assert list(Path(td).iterdir()) == [target]
+            if not (target.read_bytes() == b'old'):
+                raise AssertionError("target.read_bytes() == b'old'")
+            if not (list(Path(td).iterdir()) == [target]):
+                raise AssertionError('list(Path(td).iterdir()) == [target]')
 
     def t_batch_pdf_names():
         from unittest.mock import patch
@@ -5420,7 +5532,8 @@ def selftest() -> int:
             stub = _MsgStub()
             with patch.dict(globals(), {"QMessageBox": stub, "remember_dir": lambda *_: None}):
                 tab.start()
-            assert tab.worker is None and any("затрут" in msg for msg in stub.warned)
+            if not (tab.worker is None and any('затрут' in msg for msg in stub.warned)):
+                raise AssertionError("tab.worker is None and any(('затрут' in msg for msg in stub.warned))")
             tab.close()
 
     check("Обмен имён и откат", t_rename_swap)
@@ -5450,21 +5563,29 @@ def selftest() -> int:
 
     def t_gui():
         win = Main()
-        assert win.batch.mode.count() == win.batch.opts.count()+1, \
-            "число операций != число страниц настроек"
-        assert win.batch.mode.count() == 11 and win.tabs.count() == 3
-        assert "картинк" in win.batch.mode.itemText(3)
+        if not (win.batch.mode.count() == win.batch.opts.count() + 1):
+            raise AssertionError('число операций != число страниц настроек')
+        if not (win.batch.mode.count() == 11 and win.tabs.count() == 3):
+            raise AssertionError('win.batch.mode.count() == 11 and win.tabs.count() == 3')
+        if not ('картинк' in win.batch.mode.itemText(3)):
+            raise AssertionError("'картинк' in win.batch.mode.itemText(3)")
         for tab in (win.convert, win.stamp, win.batch):
-            assert hasattr(tab, "eta_label"), "нет ETA"
-            assert hasattr(tab, "_update_progress"), "нет _update_progress"
+            if not (hasattr(tab, 'eta_label')):
+                raise AssertionError('нет ETA')
+            if not (hasattr(tab, '_update_progress')):
+                raise AssertionError('нет _update_progress')
         for tab in (win.rename, win.convert, win.stamp, win.batch):
-            assert hasattr(tab, "filter_edit"), "нет фильтра"
-            assert hasattr(tab, "export_list"), "нет экспорта"
+            if not (hasattr(tab, 'filter_edit')):
+                raise AssertionError('нет фильтра')
+            if not (hasattr(tab, 'export_list')):
+                raise AssertionError('нет экспорта')
         for m in ("_run_current", "_delete_selected", "_add_files_current",
                   "_remove_from_convert_list", "_remove_from_stamp_list",
                   "_remove_from_batch_list"):
-            assert hasattr(win, m), f"нет метода {m}"
-        assert hasattr(win.rename, "_preview_timer"), "нет live-превью"
+            if not (hasattr(win, m)):
+                raise AssertionError(f'нет метода {m}')
+        if not (hasattr(win.rename, '_preview_timer')):
+            raise AssertionError('нет live-превью')
         win.close()
 
     check("GUI: структура вкладок, ETA, фильтры, шорткаты", t_gui)
@@ -5484,7 +5605,8 @@ def desktop_check(app, win):
 
     app.processEvents()
     print("Qt:", app.platformName(), "OS:", platform.platform())
-    assert win.isVisible() and win.tabs.count() == 3 and not win.grab().isNull()
+    if not (win.isVisible() and win.tabs.count() == 3 and (not win.grab().isNull())):
+        raise AssertionError('win.isVisible() and win.tabs.count() == 3 and (not win.grab().isNull())')
     with tempfile.TemporaryDirectory() as td:
         folder = Path(td)
         path = folder / "Тест запуска.pdf"
@@ -5494,25 +5616,32 @@ def desktop_check(app, win):
             pdf.save(str(path))
         try:
             win.editor.open_pdf(str(path))
-            assert win.editor.doc is not None and win.editor.thumbs.count() == 1
+            if not (win.editor.doc is not None and win.editor.thumbs.count() == 1):
+                raise AssertionError('win.editor.doc is not None and win.editor.thumbs.count() == 1')
             win.editor.rotate(90)
-            assert win.editor.doc[0].rotation == 90
+            if not (win.editor.doc[0].rotation == 90):
+                raise AssertionError('win.editor.doc[0].rotation == 90')
             win.editor.do_undo()
-            assert win.editor.doc[0].rotation == 0
+            if not (win.editor.doc[0].rotation == 0):
+                raise AssertionError('win.editor.doc[0].rotation == 0')
             win.editor.do_redo()
-            assert win.editor.doc[0].rotation == 90
+            if not (win.editor.doc[0].rotation == 90):
+                raise AssertionError('win.editor.doc[0].rotation == 90')
         finally:
             if win.editor.doc is not None:
                 win.editor.doc.close()
                 win.editor.doc = None
         image = folder / "image.png"
         Image.new("RGB", (40, 20), "red").save(image)
-        assert image_ratio(str(image)) == 0.5
+        if not (image_ratio(str(image)) == 0.5):
+            raise AssertionError('image_ratio(str(image)) == 0.5')
         target = folder / "Тест.docx"
         editable_docx(path, target)
-        assert "MiniAcro" in Document(target)._element.xml
+        if not ('MiniAcro' in Document(target)._element.xml):
+            raise AssertionError("'MiniAcro' in Document(target)._element.xml")
         facsimile_docx(path, target)
-        assert len(Document(target)._element.xpath("//wp:anchor")) == 1
+        if not (len(Document(target)._element.xpath('//wp:anchor')) == 1):
+            raise AssertionError("len(Document(target)._element.xpath('//wp:anchor')) == 1")
     win.close()
     print("PASS: native window, PDF, rotation, undo/redo, image and DOCX")
     return 0

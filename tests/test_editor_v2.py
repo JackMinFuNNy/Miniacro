@@ -129,3 +129,44 @@ def test_replace_cyrillic():
         m.replace_simple_span(page, "Original long line", "Привет")
         assert "Привет" in page.get_text()
         assert "Original" not in page.get_text()
+
+
+def test_redaction_removes_only_selected_text():
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 60), "Secret")
+        page.insert_text((40, 100), "Keep")
+        m.redact_region(page, fitz.Point(30, 42), fitz.Point(100, 70))
+        assert "Secret" not in page.get_text()
+        assert "Keep" in page.get_text()
+        with fitz.open(stream=pdf.tobytes(garbage=4), filetype="pdf") as restored:
+            assert "Secret" not in restored[0].get_text()
+
+
+def test_rename_keeps_pdf_and_document_list(qt, tmp_path, monkeypatch):
+    path = tmp_path / "source.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((30, 40), "File")
+        pdf.save(path)
+    editor = m.EditorTab()
+    editor.open_pdf(path)
+    monkeypatch.setattr(m.QInputDialog, "getText", lambda *a, **k: ("renamed", True))
+    editor.rename_current()
+    assert not path.exists()
+    assert editor.path == tmp_path / "renamed.pdf"
+    assert editor.path.exists()
+    assert editor.documents.item(0).text() == "renamed.pdf"
+    assert "File" in editor.doc[0].get_text()
+    editor.doc.close()
+    editor.doc = None
+    editor.close()
+
+
+def test_convert_success_does_not_open_message_box(qt, monkeypatch):
+    editor = m.Main()
+    monkeypatch.setattr(m.QMessageBox, "information", lambda *a, **k: pytest.fail("modal success"))
+    editor.convert.done(True, "Готово")
+    assert "Готово" in editor.statusBar().currentMessage()
+    editor.batch._done(True, "Готово")
+    assert "Готово" in editor.statusBar().currentMessage()
+    editor.close()

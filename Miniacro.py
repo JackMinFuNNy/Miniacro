@@ -18,11 +18,13 @@ import logging
 import math
 import os
 import platform
+import queue
 import re
 import shutil
 import subprocess  # nosec B404 # explicit LibreOffice integration, no shell
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -751,6 +753,14 @@ def run_ocr_process(channel, source, rows, language, output):
         return True
 
     try:
+        # A dirty/protected snapshot is transferred after spawn, not pickled into
+        # Process.start() on the GUI thread. It never needs an unlocked PDF on disk.
+        if hasattr(source, "recv_bytes"):
+            try:
+                source_bytes = source.recv_bytes()
+            finally:
+                source.close()
+            source = source_bytes
         doc = fitz.open(stream=source, filetype="pdf") if isinstance(source, bytes) else fitz.open(source)
         with doc:
             if output:
@@ -761,7 +771,7 @@ def run_ocr_process(channel, source, rows, language, output):
                 for i in range(0, len(words), 64):
                     send("words", [(list(box), value, span) for box, value, span in words[i:i+64]])
         send("done", None)
-    except (RuntimeError, ValueError, OSError, MemoryError, IndexError) as exc:
+    except (RuntimeError, ValueError, OSError, MemoryError, IndexError, EOFError) as exc:
         send("error", f"{type(exc).__name__}: {exc}")
     finally:
         channel.close()
@@ -778,6 +788,8 @@ class OcrTask:
         self.index = -1
         self.started = self.last_progress = time.monotonic()
         self.process = self.reader = self.folder = self.output = None
+        self.transport = None
+        self.messages = queue.SimpleQueue()
         self.complete = False
 
     def start(self, editor):
@@ -800,22 +812,67 @@ class OcrTask:
             source = Path(self.folder.name) / "input.pdf"
             doc.save(source)
         self.reader, writer = ctx.Pipe(duplex=False)
+        source_reader = source_writer = None
+        snapshot = None
         try:
+            if isinstance(source, bytes):
+                snapshot = source
+                source_reader, source_writer = ctx.Pipe(duplex=False)
+                source = source_reader
             self.process = ctx.Process(target=run_ocr_process,
                                        args=(writer, source, rows, self.language, self.output),
                                        daemon=True)
             self.process.start()
+        except (OSError, RuntimeError, ValueError):
+            if source_writer:
+                source_writer.close()
+            raise
         finally:
             writer.close()
+            if source_reader:
+                source_reader.close()
+        # Neither sending the snapshot nor receiving a partially available
+        # message may block Qt's timer (Connection.poll only promises readability,
+        # not that an entire message is ready).
+        self.transport = threading.Thread(target=self.transfer,
+                                          args=(source_writer, snapshot), daemon=True)
+        try:
+            self.transport.start()
+        except RuntimeError:
+            if source_writer:
+                source_writer.close()
+            self.transport = None
+            raise
+
+    def transfer(self, sender, snapshot):
+        """Own blocking pipe I/O; no MuPDF or Qt objects are used here."""
+        try:
+            if sender:
+                try:
+                    sender.send_bytes(snapshot)
+                finally:
+                    sender.close()
+                del snapshot
+            while True:
+                message = json.loads(self.reader.recv_bytes())
+                self.messages.put(message)
+                if message[0] in ("done", "error"):
+                    break
+        except EOFError:
+            self.messages.put(("error", "Процесс OCR завершился без результата."))
+        except (OSError, ValueError, MemoryError) as exc:
+            self.messages.put(("error", f"Ошибка передачи данных OCR: {exc}"))
+        finally:
+            self.reader.close()
 
     def poll(self):
         for _ in range(16):
-            if self.complete or not self.reader.poll():
+            if self.complete:
                 break
             try:
-                kind, value = json.loads(self.reader.recv_bytes())
-            except EOFError as exc:
-                raise RuntimeError("Процесс OCR завершился без результата.") from exc
+                kind, value = self.messages.get_nowait()
+            except queue.Empty:
+                break
             self.last_progress = time.monotonic()
             if kind == "page":
                 self.index = value
@@ -843,7 +900,10 @@ class OcrTask:
             self.process.join(timeout=1)
             if not self.process.is_alive():
                 self.process.close()
-        if self.reader:
+        if self.transport:
+            self.transport.join(timeout=.2)
+            # If it is still unwinding from cancellation, it closes its own pipe.
+        elif self.reader:
             self.reader.close()
         if self.folder:
             self.folder.cleanup()

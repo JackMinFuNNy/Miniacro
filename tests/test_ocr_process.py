@@ -12,6 +12,10 @@ from PySide6.QtTest import QTest
 
 import Miniacro as m
 
+# Slow module loading simulates a child held up by a cold boot / antivirus.
+if os.environ.get("MINIACRO_TEST_SLOW_OCR_BOOT") == "1":
+    time.sleep(2)
+
 
 def stalled(channel, *_):
     channel.send_bytes(b'["page",0]')
@@ -102,3 +106,66 @@ def test_export_searchable(editor, tmp_path):
     assert not editor.errors
     with fitz.open(target) as pdf:
         assert len(pdf) == 2 and all("PAGE" in page.get_text() for page in pdf)
+
+
+def interrupted_message(channel, *_):
+    # A worker may be suspended during a multi-write connection message.
+    import struct
+    channel.send_bytes(b'["page",0]')
+    payload = b'["done",null]'
+    os.write(channel.fileno(), struct.pack("!i", len(payload)) + payload[:1])
+    time.sleep(2)
+    os.write(channel.fileno(), payload[1:])
+    channel.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses message-mode named pipes")
+def test_cancel_during_incomplete_worker_message(editor, monkeypatch):
+    e = editor
+    monkeypatch.setattr(m, "run_ocr_process", interrupted_message)
+    e.ocr_page()
+    started = time.monotonic()
+    wait_until(lambda: e.ocr_task.index == 0)
+    e.ocr_cancel.click()
+    assert time.monotonic() - started < 1.8
+    assert e.ocr_task is None and e.ocr_button.isEnabled()
+
+
+
+def test_cancel_while_large_snapshot_worker_starts(editor, monkeypatch):
+    e = editor
+    monkeypatch.setattr(m, "run_ocr_process", stalled)
+    monkeypatch.setenv("MINIACRO_TEST_SLOW_OCR_BOOT", "1")
+    pix = fitz.Pixmap(fitz.csGRAY, 1024, 1024, os.urandom(1024 * 1024), False)
+    e.doc[0].insert_image(e.doc[0].rect, pixmap=pix)
+    assert e.doc.is_dirty
+    e.ocr_page()
+    started = time.monotonic()
+    wait_until(lambda: e.ocr_task.process is not None)
+    e.ocr_cancel.click()
+    assert time.monotonic() - started < 1.8
+    assert e.ocr_task is None and e.ocr_button.isEnabled()
+
+
+def test_recognize_unsaved_bilingual_scan(editor, tmp_path):
+    try:
+        m.ocr_data("rus+eng")
+    except RuntimeError:
+        pytest.skip("Language data checked in the packaged desktop app")
+    e = editor
+    with fitz.open() as sample:
+        page = sample.new_page(width=340, height=100)
+        writer = fitz.TextWriter(page.rect)
+        writer.append((20, 60), "ПРОТОКОЛ 12345", font=fitz.Font("cjk"), fontsize=24)
+        writer.write_text(page)
+        scan = page.get_pixmap(dpi=240)
+    page = e.doc[0]
+    page.add_redact_annot(page.rect)
+    page.apply_redactions()
+    page.insert_image(page.rect, pixmap=scan)
+    assert e.doc.is_dirty and not page.get_text()
+    e.ocr_page()
+    wait_until(lambda: e.ocr_task is None)
+    assert not e.errors
+    assert [word for _, word, _ in e.ocr_words] == ["ПРОТОКОЛ", "12345"]
+    assert e.has_ocr() and e.ocr_button.isEnabled()
